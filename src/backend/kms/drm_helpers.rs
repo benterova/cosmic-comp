@@ -364,6 +364,13 @@ pub fn gamma_size(dev: &impl ControlDevice, crtc: crtc::Handle) -> Option<u32> {
 /// interfere with the atomic state committed by the render thread.
 pub fn set_gamma(dev: &impl ControlDevice, crtc: crtc::Handle, ramp: &[u16]) -> Result<()> {
     let size = gamma_size(dev, crtc).ok_or(anyhow!("crtc has no gamma ramp"))? as usize;
+    let (red, green, blue) = split_gamma_ramp(ramp, size)?;
+    dev.set_gamma(crtc, red, green, blue)
+        .map_err(Into::<anyhow::Error>::into)
+}
+
+/// Split a ramp of `size` red, then green, then blue values into its channels.
+fn split_gamma_ramp(ramp: &[u16], size: usize) -> Result<(&[u16], &[u16], &[u16])> {
     if ramp.len() != size * 3 {
         return Err(anyhow!(
             "gamma ramp has {} entries, crtc expects {}",
@@ -373,8 +380,7 @@ pub fn set_gamma(dev: &impl ControlDevice, crtc: crtc::Handle, ramp: &[u16]) -> 
     }
     let (red, rest) = ramp.split_at(size);
     let (green, blue) = rest.split_at(size);
-    dev.set_gamma(crtc, red, green, blue)
-        .map_err(Into::<anyhow::Error>::into)
+    Ok((red, green, blue))
 }
 
 /// Restore the gamma ramp stored for `output` by a gamma control client,
@@ -413,5 +419,35 @@ pub fn panel_orientation(dev: &impl ControlDevice, conn: connector::Handle) -> R
             _ => Err(anyhow!("panel orientation has invalid value '{:?}'", val)),
         },
         _ => Err(anyhow!("panel orientation has wrong value type")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_gamma_ramp;
+
+    #[test]
+    fn splits_ramp_into_channels() {
+        let ramp = [1, 2, 3, 10, 20, 30, 100, 200, 300];
+        let (red, green, blue) = split_gamma_ramp(&ramp, 3).unwrap();
+        assert_eq!(red, [1, 2, 3]);
+        assert_eq!(green, [10, 20, 30]);
+        assert_eq!(blue, [100, 200, 300]);
+    }
+
+    #[test]
+    fn rejects_ramp_of_wrong_length() {
+        assert!(split_gamma_ramp(&[0; 8], 3).is_err());
+        assert!(split_gamma_ramp(&[0; 10], 3).is_err());
+        assert!(split_gamma_ramp(&[], 1).is_err());
+    }
+
+    #[test]
+    fn accepts_full_size_ramp() {
+        let ramp: Vec<u16> = (0..768).collect();
+        let (red, green, blue) = split_gamma_ramp(&ramp, 256).unwrap();
+        assert_eq!((red.len(), green.len(), blue.len()), (256, 256, 256));
+        assert_eq!((red[0], green[0], blue[0]), (0, 256, 512));
+        assert_eq!(blue[255], 767);
     }
 }

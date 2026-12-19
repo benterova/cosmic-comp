@@ -43,7 +43,41 @@ pub trait GammaControlHandler {
 #[derive(Debug)]
 pub struct GammaControlState {
     global: GlobalId,
-    active: Vec<(WeakOutput, ZwlrGammaControlV1)>,
+    active: ActiveControls<WeakOutput, ZwlrGammaControlV1>,
+}
+
+/// The active gamma controls, at most one per output.
+#[derive(Debug)]
+struct ActiveControls<O, C> {
+    entries: Vec<(O, C)>,
+}
+
+impl<O, C: PartialEq> ActiveControls<O, C> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, output: O, control: C) {
+        self.entries.push((output, control));
+    }
+
+    fn is_active(&self, control: &C) -> bool {
+        self.entries.iter().any(|(_, c)| c == control)
+    }
+
+    fn has_control_for<Q: ?Sized>(&self, output: &Q) -> bool
+    where
+        O: PartialEq<Q>,
+    {
+        self.entries.iter().any(|(o, _)| o == output)
+    }
+
+    fn remove(&mut self, control: &C) -> Option<O> {
+        let idx = self.entries.iter().position(|(_, c)| c == control)?;
+        Some(self.entries.remove(idx).0)
+    }
 }
 
 impl GammaControlState {
@@ -61,7 +95,7 @@ impl GammaControlState {
 
         GammaControlState {
             global,
-            active: Vec::new(),
+            active: ActiveControls::new(),
         }
     }
 
@@ -70,16 +104,15 @@ impl GammaControlState {
     }
 
     fn is_active(&self, control: &ZwlrGammaControlV1) -> bool {
-        self.active.iter().any(|(_, c)| c == control)
+        self.active.is_active(control)
     }
 
     fn has_control_for(&self, output: &Output) -> bool {
-        self.active.iter().any(|(o, _)| o == output)
+        self.active.has_control_for(output)
     }
 
     fn remove(&mut self, control: &ZwlrGammaControlV1) -> Option<WeakOutput> {
-        let idx = self.active.iter().position(|(_, c)| c == control)?;
-        Some(self.active.remove(idx).0)
+        self.active.remove(control)
     }
 }
 
@@ -157,7 +190,7 @@ where
                         state
                             .gamma_control_state()
                             .active
-                            .push((output.downgrade(), control));
+                            .push(output.downgrade(), control);
                     }
                     _ => control.failed(),
                 }
@@ -248,6 +281,117 @@ fn read_ramp(file: File, size: u32) -> Option<Vec<u16>> {
             .map(|b| u16::from_ne_bytes(*b))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActiveControls, read_ramp};
+    use std::{fs::File, io::Write, os::fd::OwnedFd, path::PathBuf};
+
+    /// A file in the temp dir with `bytes` in it, removed on drop.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn with(bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cosmic-comp-gamma-test-{}-{}",
+                std::process::id(),
+                rand_suffix()
+            ));
+            File::create(&path).unwrap().write_all(bytes).unwrap();
+            TempFile(path)
+        }
+
+        fn open(&self) -> File {
+            File::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn rand_suffix() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn ramp_bytes(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    }
+
+    #[test]
+    fn reads_exact_ramp() {
+        let values: Vec<u16> = (0..12).map(|i| i * 1000).collect();
+        let file = TempFile::with(&ramp_bytes(&values));
+        assert_eq!(read_ramp(file.open(), 4), Some(values));
+    }
+
+    #[test]
+    fn reads_from_start_regardless_of_offset() {
+        use std::io::{Seek, SeekFrom};
+        let values: Vec<u16> = vec![1, 2, 3, 4, 5, 6];
+        let file = TempFile::with(&ramp_bytes(&values));
+        let mut handle = file.open();
+        handle.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(read_ramp(handle, 2), Some(values));
+    }
+
+    #[test]
+    fn ignores_trailing_bytes() {
+        let values: Vec<u16> = vec![10, 20, 30];
+        let file = TempFile::with(&ramp_bytes(&[values.clone(), vec![99, 99]].concat()));
+        assert_eq!(read_ramp(file.open(), 1), Some(values));
+    }
+
+    #[test]
+    fn rejects_short_file() {
+        // Size 4 needs 12 values; give 11.
+        let file = TempFile::with(&ramp_bytes(&[0u16; 11]));
+        assert_eq!(read_ramp(file.open(), 4), None);
+    }
+
+    #[test]
+    fn rejects_empty_file() {
+        let file = TempFile::with(&[]);
+        assert_eq!(read_ramp(file.open(), 1), None);
+    }
+
+    #[test]
+    fn rejects_pipe_without_blocking() {
+        // The write end stays open and nothing is written: a blocking read would
+        // hang. A positional read on a pipe fails with ESPIPE instead.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let file = File::from(OwnedFd::from(reader));
+        assert_eq!(read_ramp(file, 256), None);
+    }
+
+    #[test]
+    fn one_control_per_output() {
+        let mut active = ActiveControls::<u32, &str>::new();
+        assert!(!active.has_control_for(&1));
+
+        active.push(1, "a");
+        assert!(active.has_control_for(&1));
+        assert!(!active.has_control_for(&2));
+        assert!(active.is_active(&"a"));
+        assert!(!active.is_active(&"b"));
+
+        active.push(2, "b");
+        assert_eq!(active.remove(&"a"), Some(1));
+        assert!(!active.has_control_for(&1));
+        assert!(!active.is_active(&"a"));
+        assert!(active.has_control_for(&2));
+
+        // Removing twice, or an unknown control, finds nothing.
+        assert_eq!(active.remove(&"a"), None);
+        assert_eq!(active.remove(&"c"), None);
+        assert_eq!(active.remove(&"b"), Some(2));
+        assert!(!active.has_control_for(&2));
+    }
 }
 
 macro_rules! delegate_gamma_control {
