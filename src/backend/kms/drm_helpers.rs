@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use libdisplay_info::{edid::DisplayDescriptorTag, info::Info};
 use smithay::{
     backend::drm::DrmDevice,
+    output::Output,
     reexports::drm::control::{
         AtomicCommitFlags, Device as ControlDevice, Mode, ModeFlags, PlaneType, ResourceHandle,
         atomic::AtomicModeReq,
@@ -15,7 +16,7 @@ use smithay::{
     utils::{DevPath, Transform},
 };
 use std::{collections::HashMap, ops::Range};
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub fn display_configuration(
     device: &mut DrmDevice,
@@ -347,6 +348,55 @@ pub fn clear_gamma(dev: &impl ControlDevice, crtc: crtc::Handle) -> Result<()> {
     dev.set_property(crtc, prop, property::Value::Blob(0u64).into())
         .map_err(Into::<anyhow::Error>::into)
 }
+
+/// Size of the legacy gamma ramp of `crtc`, or `None` if gamma can't be set.
+pub fn gamma_size(dev: &impl ControlDevice, crtc: crtc::Handle) -> Option<u32> {
+    dev.get_crtc(crtc)
+        .ok()
+        .map(|info| info.gamma_length())
+        .filter(|len| *len > 0)
+}
+
+/// Apply a gamma ramp (`size` red, then green, then blue values) to `crtc`.
+///
+/// Uses the legacy `SETGAMMA` ioctl. On atomic drivers the kernel translates
+/// this into a `GAMMA_LUT` update in its own atomic commit, so it does not
+/// interfere with the atomic state committed by the render thread.
+pub fn set_gamma(dev: &impl ControlDevice, crtc: crtc::Handle, ramp: &[u16]) -> Result<()> {
+    let size = gamma_size(dev, crtc).ok_or(anyhow!("crtc has no gamma ramp"))? as usize;
+    if ramp.len() != size * 3 {
+        return Err(anyhow!(
+            "gamma ramp has {} entries, crtc expects {}",
+            ramp.len(),
+            size * 3
+        ));
+    }
+    let (red, rest) = ramp.split_at(size);
+    let (green, blue) = rest.split_at(size);
+    dev.set_gamma(crtc, red, green, blue)
+        .map_err(Into::<anyhow::Error>::into)
+}
+
+/// Restore the gamma ramp stored for `output` by a gamma control client,
+/// or clear the gamma if there is none.
+pub fn restore_gamma(dev: &impl ControlDevice, crtc: crtc::Handle, output: &Output) -> Result<()> {
+    let ramp = output
+        .user_data()
+        .get::<GammaRamp>()
+        .and_then(|ramp| ramp.0.borrow().clone());
+    match ramp {
+        Some(ramp) => set_gamma(dev, crtc, &ramp).or_else(|err| {
+            warn!(?err, "Failed to restore gamma ramp, clearing gamma");
+            clear_gamma(dev, crtc)
+        }),
+        None => clear_gamma(dev, crtc),
+    }
+}
+
+/// Gamma ramp set on an output through `wlr-gamma-control`, kept so it can be
+/// re-applied after a modeset or VT switch.
+#[derive(Debug, Default)]
+pub struct GammaRamp(pub std::cell::RefCell<Option<Vec<u16>>>);
 
 pub fn panel_orientation(dev: &impl ControlDevice, conn: connector::Handle) -> Result<Transform> {
     let (val_type, val) = get_property_val(dev, conn, "panel orientation")?;

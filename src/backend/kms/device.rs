@@ -491,7 +491,7 @@ impl State {
                             .with_context(|| "Failed to enumerate connector modes")?;
 
                             if let Some(crtc) = maybe_crtc {
-                                drm_helpers::clear_gamma(new_device.drm.device(), crtc)
+                                drm_helpers::restore_gamma(new_device.drm.device(), crtc, &output)
                                     .with_context(|| "Failed to set property GAMMA_LUT")?;
 
                                 match Surface::new(
@@ -1061,7 +1061,7 @@ impl InnerDevice {
                 .with_context(|| "Failed to enumerate connector modes")?;
 
             let has_surface = if let Some(crtc) = maybe_crtc {
-                drm_helpers::clear_gamma(drm, crtc)
+                drm_helpers::restore_gamma(drm, crtc, &output)
                     .with_context(|| "Failed to set property GAMMA_LUT")?;
 
                 match Surface::new(

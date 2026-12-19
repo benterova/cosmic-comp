@@ -60,7 +60,7 @@ use std::{
 };
 
 mod device;
-mod drm_helpers;
+pub(crate) mod drm_helpers;
 pub mod render;
 mod surface;
 use device::*;
@@ -433,6 +433,14 @@ impl State {
             if let Err(err) = device.drm.lock().activate(true) {
                 error!(?err, "Failed to resume drm device");
                 continue;
+            }
+            // Another drm master may have changed the gamma while we were away.
+            for (crtc, surface) in device.inner.surfaces.iter() {
+                if let Err(err) =
+                    drm_helpers::restore_gamma(device.drm.device(), *crtc, &surface.output)
+                {
+                    warn!(?err, ?crtc, "Failed to restore gamma after resume");
+                }
             }
             if let Some(lease_state) = device.inner.leasing_global.as_mut() {
                 lease_state.resume::<State>();
