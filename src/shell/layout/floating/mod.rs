@@ -325,12 +325,12 @@ impl FloatingLayout {
 
         let old_output_geometry = {
             let layers = layer_map_for_output(&old_output);
-            layers.non_exclusive_zone()
+            layers.window_zone()
         }
         .to_f64();
         let output_geometry = {
             let layers = layer_map_for_output(output);
-            layers.non_exclusive_zone()
+            layers.window_zone()
         };
 
         for mapped in self
@@ -398,7 +398,7 @@ impl FloatingLayout {
     ) {
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let geometry = layers.non_exclusive_zone().as_local();
+        let geometry = layers.window_zone().as_local();
 
         mapped.set_bounds(geometry.size.as_logical());
         mapped.set_tiled(true);
@@ -454,7 +454,7 @@ impl FloatingLayout {
     /// it is centered and covers two thirds of the output.
     pub fn map_new_maximized(&mut self, mapped: CosmicMapped) {
         let zone = layer_map_for_output(self.space.outputs().next().unwrap())
-            .non_exclusive_zone()
+            .window_zone()
             .as_local();
         let min_size = mapped.min_size().unwrap_or_default().as_local();
         let size = Size::from((
@@ -493,7 +493,7 @@ impl FloatingLayout {
 
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let output_geometry = layers.non_exclusive_zone();
+        let output_geometry = layers.window_zone();
         mapped.set_bounds(output_geometry.size);
         let last_geometry = *mapped.last_geometry.lock().unwrap();
         let min_size = mapped.min_size().unwrap_or((320, 240).into());
@@ -711,7 +711,7 @@ impl FloatingLayout {
 
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let geometry = layers.non_exclusive_zone().as_local();
+        let geometry = layers.window_zone().as_local();
         mapped.set_bounds(geometry.size.as_logical());
         let window_size = mapped.geometry().size;
 
@@ -756,7 +756,7 @@ impl FloatingLayout {
                     previous_geometry: if window.is_maximized(false) {
                         let output = self.space.outputs().next().unwrap();
                         let layers = layer_map_for_output(output);
-                        layers.non_exclusive_zone().as_local()
+                        layers.window_zone().as_local()
                     } else {
                         mapped_geometry
                     },
@@ -1166,7 +1166,7 @@ impl FloatingLayout {
 
                 {
                     let layer_map = layer_map_for_output(&output);
-                    window.set_bounds(layer_map.non_exclusive_zone().size);
+                    window.set_bounds(layer_map.window_zone().size);
                 }
 
                 if focused {
@@ -1240,7 +1240,7 @@ impl FloatingLayout {
 
                 let output = self.space.outputs().next().unwrap().clone();
                 let layers = layer_map_for_output(&output);
-                let output_geometry = layers.non_exclusive_zone();
+                let output_geometry = layers.window_zone();
                 std::mem::drop(layers);
 
                 let current_geometry = self
@@ -1413,9 +1413,7 @@ impl FloatingLayout {
         let output_size = output.geometry().size.as_local();
         let old_output_size = Some(self.last_output_size).filter(|size| *size != output_size);
 
-        let geometry = layer_map_for_output(&output)
-            .non_exclusive_zone()
-            .as_local();
+        let geometry = layer_map_for_output(&output).window_zone().as_local();
 
         // update elements
         for mapped in self
@@ -1513,6 +1511,14 @@ impl FloatingLayout {
                 Animation::Open(Glide::new(0.0, 1.0, 0.0, Instant::now())),
             );
         }
+    }
+
+    /// How visible the maximized windows are, `None` if there are none.
+    pub fn maximized_openness(&self) -> Option<f32> {
+        self.mapped()
+            .filter(|mapped| mapped.is_maximized(true))
+            .map(|mapped| self.openness(mapped).clamp(0.0, 1.0) as f32)
+            .reduce(f32::max)
     }
 
     /// How far the animation of a window that has just been opened is, from 0 to 1.
@@ -1621,7 +1627,7 @@ impl FloatingLayout {
         let output = self.space.outputs().next().unwrap();
         let output_geometry = {
             let layers = layer_map_for_output(output);
-            layers.non_exclusive_zone()
+            layers.window_zone()
         };
         let output_scale = output.current_scale().fractional_scale();
         let mut lower_elements = SmallVec::<[_; 4]>::new_const();
@@ -1802,7 +1808,7 @@ impl FloatingLayout {
     fn snapped_geometry(&self, corners: &TiledCorners) -> Rectangle<i32, Local> {
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let non_exclusive = layers.non_exclusive_zone();
+        let non_exclusive = layers.window_zone();
         std::mem::drop(layers);
         corners.relative_geometry(non_exclusive, self.gaps())
     }

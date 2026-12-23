@@ -1003,6 +1003,10 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
             "touch_edge_swipes" => {
                 let new = get_config::<TouchEdgeSwipeConfig>(&config, "touch_edge_swipes");
                 state.common.config.cosmic_conf.touch_edge_swipes = new;
+                state.common.update_gesture_bar();
+                for output in state.common.shell.read().outputs() {
+                    state.backend.schedule_render(output);
+                }
             }
             "tablet_mode" => {
                 let new = get_config::<bool>(&config, "tablet_mode");
@@ -1019,6 +1023,16 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                 if new != state.common.config.cosmic_conf.tablet_motion {
                     state.common.config.cosmic_conf.tablet_motion = new;
                     state.common.update_config();
+                }
+            }
+            "tablet_gesture_bar" => {
+                let new = get_config::<bool>(&config, "tablet_gesture_bar");
+                if new != state.common.config.cosmic_conf.tablet_gesture_bar {
+                    state.common.config.cosmic_conf.tablet_gesture_bar = new;
+                    state.common.update_gesture_bar();
+                    for output in state.common.shell.read().outputs() {
+                        state.backend.schedule_render(output);
+                    }
                 }
             }
             "cursor_size" => {

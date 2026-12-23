@@ -401,7 +401,7 @@ impl State {
                 Some(output.geometry().size.as_logical())
             } else if pending.maximized || opens_maximized {
                 let active_output = shell.seats.last_active().active_output();
-                let zone = layer_map_for_output(&active_output).non_exclusive_zone();
+                let zone = layer_map_for_output(&active_output).window_zone();
                 Some(zone.size)
             } else {
                 None

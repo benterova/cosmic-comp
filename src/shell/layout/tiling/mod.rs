@@ -2185,7 +2185,7 @@ impl TilingLayout {
 
                 {
                     let layer_map = layer_map_for_output(&self.output);
-                    window.set_bounds(layer_map.non_exclusive_zone().size);
+                    window.set_bounds(layer_map.window_zone().size);
                 }
 
                 TilingLayout::map_to_tree(
@@ -2662,7 +2662,7 @@ impl TilingLayout {
         window.output_enter(&self.output, window.bbox());
         {
             let layer_map = layer_map_for_output(&self.output);
-            window.set_bounds(layer_map.non_exclusive_zone().size);
+            window.set_bounds(layer_map.window_zone().size);
         }
 
         let mapped = match self.last_overview_hover.as_ref().map(|(_, zone)| zone) {
@@ -2995,7 +2995,7 @@ impl TilingLayout {
             let mut configures = Vec::new();
 
             let (outer, inner) = gaps;
-            let mut geo = layer_map_for_output(output).non_exclusive_zone().as_local();
+            let mut geo = layer_map_for_output(output).window_zone().as_local();
             geo.loc.x += outer;
             geo.loc.y += outer;
             geo.size.w -= outer * 2;
@@ -3422,9 +3422,7 @@ impl TilingLayout {
         ) {
             return;
         };
-        let non_exclusive_zone = layer_map_for_output(&self.output)
-            .non_exclusive_zone()
-            .as_local();
+        let non_exclusive_zone = layer_map_for_output(&self.output).window_zone().as_local();
         let geometries = geometries_for_groupview(
             tree,
             Option::<&mut GlowRenderer>::None,

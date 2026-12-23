@@ -288,12 +288,14 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
         .find_map(|(surface, relative)| {
             let map = layer_map_for_output(output);
             let layer = map.layer_for_surface(&surface, WindowSurfaceType::ALL);
-            layer.and_then(|s| map.layer_geometry(s)).map(|local| {
-                Rectangle::new(
-                    Point::from((local.loc.x + relative.loc.x, local.loc.y + relative.loc.y)),
-                    relative.size,
-                )
-            })
+            layer
+                .and_then(|s| map.placed_layer_geometry(s))
+                .map(|local| {
+                    Rectangle::new(
+                        Point::from((local.loc.x + relative.loc.x, local.loc.y + relative.loc.y)),
+                        relative.size,
+                    )
+                })
         })
         .unwrap_or_else(|| {
             let output_size = output.geometry().size;

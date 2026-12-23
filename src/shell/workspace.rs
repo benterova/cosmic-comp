@@ -39,7 +39,7 @@ use smithay::{
         element::{
             Element, Id, RenderElement, texture::TextureRenderElement, utils::RescaleRenderElement,
         },
-        gles::GlesTexture,
+        gles::{GlesTexture, element::PixelShaderElement},
         glow::GlowRenderer,
         utils::{DamageSet, OpaqueRegions},
     },
@@ -1640,7 +1640,7 @@ impl Workspace {
         let output_scale = self.output.current_scale().fractional_scale();
         let zone = {
             let layer_map = layer_map_for_output(&self.output);
-            layer_map.non_exclusive_zone().as_local()
+            layer_map.window_zone().as_local()
         };
         let focused = self.focus_stack.get(last_active_seat).last().cloned();
         let fullscreen_focused = matches!(focused, Some(FocusTarget::Fullscreen(_)));
@@ -1869,7 +1869,7 @@ impl Workspace {
         let output_scale = self.output.current_scale().fractional_scale();
         let zone = {
             let layer_map = layer_map_for_output(&self.output);
-            layer_map.non_exclusive_zone().as_local()
+            layer_map.window_zone().as_local()
         };
 
         // Render popups for the top (most recently focused) fullscreen
@@ -2282,6 +2282,17 @@ where
 {
     fn from(elem: CosmicMappedRenderElement<R>) -> Self {
         WorkspaceRenderElement::Window(elem)
+    }
+}
+
+impl<R> From<PixelShaderElement> for WorkspaceRenderElement<R>
+where
+    R: AsGlowRenderer,
+    R::TextureId: Send + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    fn from(elem: PixelShaderElement) -> Self {
+        WorkspaceRenderElement::Window(elem.into())
     }
 }
 

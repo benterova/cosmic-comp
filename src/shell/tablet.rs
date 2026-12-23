@@ -6,14 +6,20 @@
 //! access to the config.
 
 use super::{CosmicSurface, layout};
+use cosmic_comp_config::{CosmicCompConfig, EdgeSwipeAction};
 use smithay::{
     backend::input::{InputBackend, InputEvent},
+    desktop::{LayerMap, LayerSurface},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
+    utils::{Logical, Rectangle},
+    wayland::shell::wlr_layer::Anchor,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static MODE: AtomicBool = AtomicBool::new(false);
 static MOTION: AtomicBool = AtomicBool::new(false);
+static BAR: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicBool = AtomicBool::new(false);
 static TOUCH_USED_LAST: AtomicBool = AtomicBool::new(false);
 
 pub fn mode() -> bool {
@@ -32,6 +38,63 @@ pub fn motion() -> bool {
 
 pub fn set_motion(enabled: bool) {
     MOTION.store(enabled, Ordering::Relaxed);
+}
+
+/// Height of the strip at the bottom that belongs to the gesture bar, in logical pixels.
+pub const BAR_HEIGHT: i32 = 20;
+
+/// Whether there is a gesture bar. It keeps [`BAR_HEIGHT`] at the bottom of the screen free from
+/// windows and shell surfaces, because a handle above them would cover their controls, and a
+/// finger on it could mean either.
+pub fn bar() -> bool {
+    BAR.load(Ordering::Relaxed)
+}
+
+/// Returns `true` if this added or removed the gesture bar.
+pub fn set_bar(config: &CosmicCompConfig) -> bool {
+    let swipes = &config.touch_edge_swipes;
+    let bar = config.tablet_mode
+        && config.tablet_gesture_bar
+        && swipes.enabled
+        && swipes.bottom != EdgeSwipeAction::None;
+    BAR.swap(bar, Ordering::Relaxed) != bar
+}
+
+/// The lock screen has no gesture bar, so shell surfaces above it get the whole screen.
+pub fn set_locked(locked: bool) {
+    LOCKED.store(locked, Ordering::Relaxed);
+}
+
+/// Layer shell geometry with the gesture bar taken into account. Use this in place of the methods
+/// of [`LayerMap`], which knows nothing about the bar.
+pub trait LayerMapExt {
+    /// The area for windows
+    fn window_zone(&self) -> Rectangle<i32, Logical>;
+    /// Where a layer surface is. Surfaces at the bottom edge sit on top of the gesture bar.
+    fn placed_layer_geometry(&self, layer: &LayerSurface) -> Option<Rectangle<i32, Logical>>;
+}
+
+impl LayerMapExt for LayerMap {
+    fn window_zone(&self) -> Rectangle<i32, Logical> {
+        let mut zone = self.non_exclusive_zone();
+        if bar() {
+            zone.size.h = (zone.size.h - BAR_HEIGHT).max(0);
+        }
+        zone
+    }
+
+    fn placed_layer_geometry(&self, layer: &LayerSurface) -> Option<Rectangle<i32, Logical>> {
+        let mut geometry = self.layer_geometry(layer)?;
+        let anchor = layer.cached_state().anchor;
+        if bar()
+            && !LOCKED.load(Ordering::Relaxed)
+            && anchor.contains(Anchor::BOTTOM)
+            && !anchor.contains(Anchor::TOP)
+        {
+            geometry.loc.y -= BAR_HEIGHT;
+        }
+        Some(geometry)
+    }
 }
 
 /// What clients are told about window management. Clients that respect it hide the buttons for

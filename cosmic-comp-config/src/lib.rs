@@ -119,6 +119,8 @@ pub struct CosmicCompConfig {
     pub tablet_mode: bool,
     /// Animate windows and shell surfaces in tablet mode
     pub tablet_motion: bool,
+    /// Show a handle for the bottom edge swipes in tablet mode. Needs an action for `bottom`
+    pub tablet_gesture_bar: bool,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
 }
@@ -163,6 +165,7 @@ impl Default for CosmicCompConfig {
             touch_edge_swipes: TouchEdgeSwipeConfig::default(),
             tablet_mode: false,
             tablet_motion: true,
+            tablet_gesture_bar: true,
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
         }

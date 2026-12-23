@@ -11,7 +11,12 @@
 //! screen, which makes room for the application library or the workspace overview.
 
 use crate::{
-    shell::{SeatExt, motion::CLIENT_TIMEOUT, tablet},
+    backend::render::gesture_bar::shows_fullscreen,
+    shell::{
+        SeatExt,
+        motion::CLIENT_TIMEOUT,
+        tablet::{self, BAR_HEIGHT},
+    },
     state::State,
     utils::prelude::*,
 };
@@ -50,7 +55,13 @@ pub enum Edge {
 
 impl Edge {
     /// The edge whose zone contains `position`. In a corner the nearest edge wins.
-    fn at(position: Point<f64, Global>, output: Rectangle<i32, Global>, zone: f64) -> Option<Edge> {
+    /// `bottom_zone` is the width of the zone at the bottom, `zone` that of the others.
+    fn at(
+        position: Point<f64, Global>,
+        output: Rectangle<i32, Global>,
+        zone: f64,
+        bottom_zone: f64,
+    ) -> Option<Edge> {
         let output = output.to_f64();
         let x = position.x - output.loc.x;
         let y = position.y - output.loc.y;
@@ -61,7 +72,13 @@ impl Edge {
             (Edge::Bottom, output.size.h - y),
         ]
         .into_iter()
-        .filter(|(_, distance)| (0.0..zone).contains(distance))
+        .filter(|(edge, distance)| {
+            let zone = match edge {
+                Edge::Bottom => bottom_zone,
+                _ => zone,
+            };
+            (0.0..zone).contains(distance)
+        })
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
         .map(|(edge, _)| edge)
     }
@@ -141,6 +158,14 @@ impl Tracking {
     }
 }
 
+/// What is above the gesture bar
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarArea {
+    Alone,
+    /// The keys of the bottom row must not lose touches to the bar
+    BelowKeyboard,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     /// Not decided yet, keep holding the touch back
@@ -173,6 +198,8 @@ pub struct EdgeSwipe {
     edge: Edge,
     start: Point<f64, Global>,
     last: Point<f64, Global>,
+    /// It started on the gesture bar, where no client gets touches
+    in_bar: bool,
     /// The action has run; ignore the finger until it is lifted
     done: bool,
     /// Set as long as something follows the finger
@@ -202,9 +229,21 @@ impl State {
         if !config.enabled || self.common.touch_points > 1 {
             return false;
         }
-        let Some(edge) = Edge::at(position, output.geometry(), config.zone as f64) else {
+        let bar = self.edge_swipe_bar(seat, output);
+        let geometry = output.geometry();
+        let zone = config.zone as f64;
+        // A finger that comes in over the bezel is often first seen above the gesture bar.
+        let bottom_zone = match bar {
+            Some(BarArea::Alone) => zone.max(BAR_HEIGHT as f64 + 4.0),
+            Some(BarArea::BelowKeyboard) => BAR_HEIGHT as f64,
+            None => zone,
+        };
+        let Some(edge) = Edge::at(position, geometry, zone, bottom_zone) else {
             return false;
         };
+        let in_bar = bar.is_some()
+            && edge == Edge::Bottom
+            && position.y >= (geometry.loc.y + geometry.size.h - BAR_HEIGHT) as f64;
         if *edge.action(config) == EdgeSwipeAction::None
             // The lock screen gets every touch unchanged.
             || self.common.shell.read().session_lock.is_some()
@@ -213,18 +252,22 @@ impl State {
             return false;
         }
 
-        let hold_timer = self
-            .common
-            .event_loop_handle
-            .insert_source(Timer::from_duration(HOLD_TIMEOUT), |_, _, state| {
-                if let Some(swipe) = state.common.edge_swipe.as_mut() {
-                    // The source is dropped by returning, so there is nothing left to remove.
-                    swipe.hold_timer = None;
-                }
-                state.edge_swipe_replay(InputTime::now());
-                TimeoutAction::Drop
-            })
-            .ok();
+        // Nothing below the gesture bar waits for this finger, so it may take its time.
+        let hold_timer = if in_bar {
+            None
+        } else {
+            self.common
+                .event_loop_handle
+                .insert_source(Timer::from_duration(HOLD_TIMEOUT), |_, _, state| {
+                    if let Some(swipe) = state.common.edge_swipe.as_mut() {
+                        // The source is dropped by returning, so there is nothing left to remove.
+                        swipe.hold_timer = None;
+                    }
+                    state.edge_swipe_replay(InputTime::now());
+                    TimeoutAction::Drop
+                })
+                .ok()
+        };
         self.common.edge_swipe = Some(EdgeSwipe {
             seat: seat.clone(),
             output: output.clone(),
@@ -232,6 +275,7 @@ impl State {
             edge,
             start: position,
             last: position,
+            in_bar,
             done: false,
             tracking: None,
             hold_timer,
@@ -308,10 +352,27 @@ impl State {
                 } else {
                     // A tap: deliver the press now, the caller delivers the release.
                     self.edge_swipe_replay(time);
-                    false
+                    // It is still there only if it was on the gesture bar.
+                    self.common.edge_swipe.take().is_some()
                 }
             }
             _ => false,
+        }
+    }
+
+    /// Where the gesture bar is, if there is one on `output` now.
+    fn edge_swipe_bar(&self, seat: &Seat<State>, output: &Output) -> Option<BarArea> {
+        if !tablet::bar() {
+            return None;
+        }
+        let shell = self.common.shell.read();
+        let workspace = shell.active_space(output)?;
+        if shows_fullscreen(&shell, output, workspace, seat) {
+            None
+        } else if shell.motion.has_keyboard(output) {
+            Some(BarArea::BelowKeyboard)
+        } else {
+            Some(BarArea::Alone)
         }
     }
 
@@ -475,7 +536,12 @@ impl State {
             // Nothing held back, or a swipe whose finger is still down and stays swallowed.
             return;
         }
-        let swipe = self.common.edge_swipe.take().unwrap();
+        let mut swipe = self.common.edge_swipe.take().unwrap();
+        if swipe.in_bar {
+            swipe.done = true;
+            self.common.edge_swipe = Some(swipe);
+            return;
+        }
         if let Some(token) = swipe.hold_timer {
             self.common.event_loop_handle.remove(token);
         }
@@ -565,13 +631,15 @@ mod tests {
 
     #[test]
     fn finds_the_edge() {
-        let at = |x, y| Edge::at(p(x, y), output(), 16.0);
+        let at = |x, y| Edge::at(p(x, y), output(), 16.0, 24.0);
         assert_eq!(at(3.0, 400.0), Some(Edge::Left));
         assert_eq!(at(1277.0, 400.0), Some(Edge::Right));
         assert_eq!(at(640.0, 2.0), Some(Edge::Top));
         assert_eq!(at(640.0, 799.0), Some(Edge::Bottom));
         assert_eq!(at(640.0, 400.0), None);
         assert_eq!(at(16.0, 400.0), None);
+        assert_eq!(at(640.0, 777.0), Some(Edge::Bottom));
+        assert_eq!(at(640.0, 23.0), None);
         // Corner: 2 px from the left, 10 px from the top
         assert_eq!(at(2.0, 10.0), Some(Edge::Left));
     }

@@ -16,6 +16,7 @@ use crate::{
         kms::render::gles::GbmGlowBackend,
         render::{
             element::DamageElement,
+            gesture_bar::GestureBar,
             shadow::{SHADOW_SHADER, ShadowShader},
             wayland::{
                 SurfaceRenderElement,
@@ -92,6 +93,7 @@ use smithay_egui::EguiState;
 pub mod animations;
 pub mod cursor;
 pub mod element;
+pub mod gesture_bar;
 pub mod shadow;
 pub mod wayland;
 use self::element::{AsGlowRenderer, CosmicElement};
@@ -837,6 +839,13 @@ where
     };
     let crop_to_output = |element| place(element, &Placement::REST);
 
+    let bar = GestureBar::new(&shell, output, workspace, last_active_seat);
+    if element_filter != ElementFilter::ExcludeWorkspaceOverview {
+        for elem in bar.handle(renderer) {
+            elements.extend(crop_to_output(elem.into()).map(Into::into));
+        }
+    }
+
     let frame_time = Instant::now();
     let app = shell
         .motion
@@ -890,7 +899,7 @@ where
                 workspace_idx,
             } => {
                 let placement = {
-                    let geometry = layer_map_for_output(output).layer_geometry(&layer);
+                    let geometry = layer_map_for_output(output).placed_layer_geometry(&layer);
                     geometry
                         .and_then(|geometry| {
                             shell.motion.layer_placement(&layer, geometry, frame_time)
@@ -1140,10 +1149,10 @@ where
                 );
             }
             Stage::Workspace { workspace, offset } => {
-                for (snapshot, location, placement) in
-                    shell
-                        .motion
-                        .closing(output, Place::Workspace(workspace.handle), frame_time)
+                for (idx, (snapshot, location, placement)) in shell
+                    .motion
+                    .closing(output, Place::Workspace(workspace.handle), frame_time)
+                    .enumerate()
                 {
                     for elem in snapshot.elements(
                         renderer,
@@ -1151,6 +1160,11 @@ where
                         scale,
                         placement.alpha,
                     ) {
+                        elements.extend(place(elem.into(), &placement).map(Into::into));
+                    }
+                    if location.x == 0.0
+                        && let Some(elem) = bar.strip(renderer, 2 + idx, placement.alpha)
+                    {
                         elements.extend(place(elem.into(), &placement).map(Into::into));
                     }
                 }
@@ -1175,6 +1189,20 @@ where
                         }
                     },
                 );
+                // The strip below the windows is a part of them.
+                let slot = (workspace.handle != current.0) as usize;
+                if let Some(alpha) = workspace.floating_layer.maximized_openness()
+                    && let Some(elem) = bar.strip(renderer, slot, alpha)
+                    && let Some(elem) = place(elem.into(), &app)
+                {
+                    elements.push(CosmicElement::Workspace(
+                        RelocateRenderElement::from_element(
+                            elem,
+                            (offset.to_f64() + app.offset).to_physical_precise_round(scale),
+                            Relocate::Relative,
+                        ),
+                    ));
+                }
             }
         };
 

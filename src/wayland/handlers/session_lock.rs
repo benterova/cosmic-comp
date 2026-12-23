@@ -34,6 +34,7 @@ impl SessionLockHandler for State {
         locker.lock();
         // Nothing of the session may still move above the lock screen.
         shell.motion.clear();
+        crate::shell::tablet::set_locked(true);
         shell.session_lock = Some(SessionLock {
             ext_session_lock,
             surfaces: HashMap::new(),
@@ -47,6 +48,7 @@ impl SessionLockHandler for State {
     fn unlock(&mut self) {
         let mut shell = self.common.shell.write();
         shell.session_lock = None;
+        crate::shell::tablet::set_locked(false);
 
         let seats = shell.seats.iter().cloned().collect::<Vec<_>>();
         for seat in &seats {

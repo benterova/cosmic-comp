@@ -229,7 +229,7 @@ impl MoveGrabState {
 
         let non_exclusive_geometry = {
             let layers = layer_map_for_output(output);
-            layers.non_exclusive_zone()
+            layers.window_zone()
         };
 
         let gaps = (theme.gaps.0 as i32, theme.gaps.1 as i32);

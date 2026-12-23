@@ -1622,6 +1622,7 @@ impl Common {
             mapped.update_appearance_conf(&self.config.cosmic_conf.appearance_settings);
         }
 
+        let bar_changed = tablet::set_bar(&self.config.cosmic_conf);
         if tablet::set_mode(self.config.cosmic_conf.tablet_mode) {
             self.xdg_shell_state
                 .replace_capabilities(tablet::capabilities());
@@ -1633,11 +1634,20 @@ impl Common {
             // The title bar of maximized windows appears or disappears, which changes their size.
             // This also sends the configure events.
             shell_ref.workspaces.recalculate();
+        } else if bar_changed {
+            shell_ref.workspaces.recalculate();
         }
         tablet::set_motion(self.config.cosmic_conf.tablet_motion);
         if !tablet::motion() {
             shell_ref.motion.clear();
             shell_ref.workspaces.recalculate();
+        }
+    }
+
+    /// Make room for the gesture bar, or give it back to the windows.
+    pub fn update_gesture_bar(&mut self) {
+        if tablet::set_bar(&self.config.cosmic_conf) {
+            self.shell.write().workspaces.recalculate();
         }
     }
 
@@ -1754,6 +1764,7 @@ impl Shell {
     pub fn new(config: &Config) -> Self {
         tablet::set_mode(config.cosmic_conf.tablet_mode);
         tablet::set_motion(config.cosmic_conf.tablet_motion);
+        tablet::set_bar(&config.cosmic_conf);
         let theme = cosmic::theme::system_preference();
 
         let tiling_exceptions = layout::TilingExceptions::new(config.tiling_exceptions.iter());
@@ -3180,11 +3191,7 @@ impl Shell {
             workspace.floating_layer.map_new_maximized(mapped.clone());
         } else if is_dialog || floating_exception || !workspace.tiling_enabled {
             let modal_anchor = modal_anchor.or_else(|| {
-                tablet::mode().then(|| {
-                    layer_map_for_output(&output)
-                        .non_exclusive_zone()
-                        .as_local()
-                })
+                tablet::mode().then(|| layer_map_for_output(&output).window_zone().as_local())
             });
             if let Some(anchor) = modal_anchor {
                 workspace

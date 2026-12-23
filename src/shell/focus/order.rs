@@ -19,7 +19,7 @@ use crate::{
     },
     utils::{
         geometry::*,
-        prelude::OutputExt,
+        prelude::{LayerMapExt, OutputExt},
         quirks::{WORKSPACE_OVERVIEW_NAMESPACE, workspace_overview_is_open},
     },
     wayland::protocols::{session_lock_layer::layer_show_on_lock, workspace::WorkspaceHandle},
@@ -529,7 +529,7 @@ fn layer_surfaces(
         layer_map
             .layers_on(layer)
             .rev()
-            .map(|s| (s.clone(), layer_map.layer_geometry(s).unwrap()))
+            .map(|s| (s.clone(), layer_map.placed_layer_geometry(s).unwrap()))
             .collect::<Vec<_>>()
     };
 

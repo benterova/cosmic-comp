@@ -651,10 +651,19 @@ impl Motion {
         }
     }
 
-    fn has_layer(&self, output: &Output, styles: &[Style]) -> bool {
+    pub fn has_layer(&self, output: &Output, styles: &[Style]) -> bool {
         layer_map_for_output(output)
             .layers()
             .any(|layer| layer_style(layer.namespace()).is_some_and(|s| styles.contains(&s)))
+    }
+
+    /// Whether the on-screen keyboard is there, or still on its way out.
+    pub fn has_keyboard(&self, output: &Output) -> bool {
+        self.has_layer(output, &[Style::FromBottom])
+            || self
+                .closing
+                .iter()
+                .any(|closing| closing.style == Style::FromBottom && closing.output == *output)
     }
 
     /// Whether the application library or the overview has arrived on top of the windows.
@@ -769,7 +778,7 @@ impl Motion {
         let Some(style) = layer_style(layer.namespace()) else {
             return;
         };
-        let Some(geometry) = layer_map_for_output(output).layer_geometry(layer) else {
+        let Some(geometry) = layer_map_for_output(output).placed_layer_geometry(layer) else {
             return;
         };
         let Some(snapshot) = Snapshot::take(layer.wl_surface()) else {

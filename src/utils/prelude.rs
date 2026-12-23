@@ -6,6 +6,7 @@ use smithay::{
 };
 
 pub use super::geometry::*;
+pub use crate::shell::tablet::LayerMapExt;
 pub use crate::shell::{SeatExt, Shell, Workspace};
 pub use crate::state::{Common, State};
 pub use crate::wayland::handlers::xdg_shell::popup::update_reactive_popups;

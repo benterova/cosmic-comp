@@ -35,7 +35,7 @@ use smithay::{
 };
 use wayland_backend::server::{GlobalId, ObjectId};
 
-use crate::utils::prelude::{RectExt, RectGlobalExt, RectLocalExt};
+use crate::utils::prelude::{LayerMapExt, RectExt, RectGlobalExt, RectLocalExt};
 
 use super::{
     toplevel_info::{
@@ -108,7 +108,7 @@ impl OverlapNotifyState {
                         let mut new_snapshot = OverlapSnapshot::default();
 
                         let layer_geo = map
-                            .layer_geometry(layer_surface)
+                            .placed_layer_geometry(layer_surface)
                             .unwrap_or_default()
                             .as_local()
                             .to_global(&output);
@@ -149,7 +149,7 @@ impl OverlapNotifyState {
                                 continue;
                             }
                             let other_geo = map
-                                .layer_geometry(other_surface)
+                                .placed_layer_geometry(other_surface)
                                 .unwrap_or_default()
                                 .as_local()
                                 .to_global(&output);
