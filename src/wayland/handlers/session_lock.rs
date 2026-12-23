@@ -60,6 +60,8 @@ impl SessionLockHandler for State {
         for output in shell.outputs() {
             self.backend.schedule_render(output);
         }
+        drop(shell);
+        self.refresh_sight();
     }
 
     fn new_surface(&mut self, lock_surface: LockSurface, wl_output: WlOutput) {

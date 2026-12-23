@@ -1407,6 +1407,9 @@ impl Common {
                 && let Some(grab_state) = move_grab.lock().unwrap().as_ref()
             {
                 for (window, _) in grab_state.element().windows() {
+                    if window.is_out_of_sight() {
+                        continue;
+                    }
                     let throttle = throttle(&window, window.x11_surface().is_some());
                     window.send_frame(output, time, throttle, should_send);
                 }
@@ -1432,18 +1435,26 @@ impl Common {
             .mapped()
             .for_each(|mapped| {
                 for (window, _) in mapped.windows() {
+                    if window.is_out_of_sight() {
+                        continue;
+                    }
                     let throttle = throttle(&window, window.x11_surface().is_some());
                     window.send_frame(output, time, throttle, should_send);
                 }
             });
 
         if let Some(active) = shell.active_space(output) {
-            if let Some(fs) = active.get_fullscreen(shell.seats.last_active()) {
+            if let Some(fs) = active.get_fullscreen(shell.seats.last_active())
+                && !fs.surface.is_out_of_sight()
+            {
                 let throttle = throttle(&fs.surface, fs.surface.x11_surface().is_some());
                 fs.surface.send_frame(output, time, throttle, should_send);
             }
             active.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
+                    if window.is_out_of_sight() {
+                        continue;
+                    }
                     let throttle = throttle(&window, window.x11_surface().is_some());
                     window.send_frame(output, time, throttle, should_send);
                 }
@@ -1452,6 +1463,9 @@ impl Common {
             // other (throttled) windows
             active.minimized_windows.iter().for_each(|m| {
                 for window in m.windows() {
+                    if window.is_out_of_sight() {
+                        continue;
+                    }
                     let throttle = throttle(&window, window.x11_surface().is_some());
                     window.send_frame(output, time, throttle, |_, _| None);
                 }
@@ -1462,7 +1476,9 @@ impl Common {
                 .spaces_for_output(output)
                 .filter(|w| w.handle != active.handle)
             {
-                if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
+                if let Some(fs) = space.get_fullscreen(shell.seats.last_active())
+                    && !fs.surface.is_out_of_sight()
+                {
                     let throttle = min(
                         throttle(space, false),
                         throttle(&fs.surface, fs.surface.x11_surface().is_some()),
@@ -1471,6 +1487,9 @@ impl Common {
                 }
                 space.mapped().for_each(|mapped| {
                     for (window, _) in mapped.windows() {
+                        if window.is_out_of_sight() {
+                            continue;
+                        }
                         let throttle = min(
                             throttle(space, false),
                             throttle(&window, window.x11_surface().is_some()),
@@ -1480,6 +1499,9 @@ impl Common {
                 });
                 space.minimized_windows.iter().for_each(|m| {
                     for window in m.windows() {
+                        if window.is_out_of_sight() {
+                            continue;
+                        }
                         let throttle = throttle(&window, window.x11_surface().is_some());
                         window.send_frame(output, time, throttle, |_, _| None);
                     }

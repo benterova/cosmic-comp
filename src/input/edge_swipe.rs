@@ -263,6 +263,13 @@ pub struct EdgeSwipe {
     hold_timer: Option<RegistrationToken>,
 }
 
+impl EdgeSwipe {
+    /// Whose finger it is and on which output, if it comes from this edge
+    pub fn is_from(&self, edge: Edge) -> Option<(&Seat<State>, &Output)> {
+        (self.edge == edge).then_some((&self.seat, &self.output))
+    }
+}
+
 impl State {
     /// What a swipe from `edge` does on `output`.
     fn edge_swipe_action(&self, edge: Edge, output: &Output) -> EdgeSwipeAction {
@@ -348,6 +355,10 @@ impl State {
             up: (edge == Edge::Bottom).then(|| SwipeUp::new(position, time)),
             hold_timer,
         });
+        if edge == Edge::Bottom {
+            // The applications beside this one may come into view.
+            self.refresh_sight();
+        }
         true
     }
 

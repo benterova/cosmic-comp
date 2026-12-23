@@ -107,6 +107,7 @@ pub mod motion;
 pub mod quick_switch;
 pub mod recents;
 mod seats;
+pub mod sight;
 pub mod tablet;
 mod workspace;
 pub mod zoom;

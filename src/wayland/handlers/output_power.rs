@@ -27,6 +27,7 @@ pub fn set_all_surfaces_dpms_on(state: &mut State) {
         let seat = state.common.shell.read().seats.last_active().clone();
         state.common.idle_notifier_state.notify_activity(&seat);
         OutputPowerState::refresh(state);
+        state.refresh_sight();
     }
 }
 

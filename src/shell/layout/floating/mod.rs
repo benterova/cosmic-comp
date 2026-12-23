@@ -839,7 +839,7 @@ impl FloatingLayout {
     }
 
     /// What is on screen, from top to bottom.
-    fn visible(&self) -> impl Iterator<Item = &CosmicMapped> {
+    pub fn visible(&self) -> impl Iterator<Item = &CosmicMapped> {
         let top_app = self.top_app();
         let mut hidden = false;
         self.mapped().take_while(move |mapped| {

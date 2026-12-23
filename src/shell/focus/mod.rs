@@ -238,6 +238,7 @@ impl Shell {
         update_focus_state(seat, target, state, serial, update_cursor);
 
         state.common.shell.write().update_active();
+        state.refresh_sight();
     }
 
     // We suppress Element(X) to Fullscreen(X) transition to avoid

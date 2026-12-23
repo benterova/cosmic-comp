@@ -1554,6 +1554,37 @@ impl Workspace {
             .chain(self.tiling_layer.mapped().map(|(w, _)| w))
     }
 
+    /// Every window, whether it is on screen or not
+    pub fn all_windows(&self) -> impl Iterator<Item = CosmicSurface> + '_ {
+        (self.mapped().flat_map(|mapped| mapped.windows()))
+            .map(|(window, _)| window)
+            .chain(self.fullscreen_surfaces.iter().map(|f| f.surface.clone()))
+            .chain(self.minimized_windows.iter().flat_map(|m| m.windows()))
+    }
+
+    /// The windows that are drawn. Keep in sync with [`Workspace::render`].
+    pub fn windows_in_sight(&self, seat: &Seat<State>) -> Vec<CosmicSurface> {
+        let is_animating = self.fullscreen_surfaces.iter().any(|f| f.is_animating());
+        let mut windows = (self.fullscreen_surfaces.iter())
+            .filter(|f| f.is_animating())
+            .map(|f| f.surface.clone())
+            .collect::<Vec<_>>();
+        let top = self.get_fullscreen(seat).map(|f| f.surface.clone());
+        let is_focused = top.is_some()
+            && matches!(
+                self.focus_stack.get(seat).last(),
+                Some(FocusTarget::Fullscreen(_))
+            );
+        if is_focused || !self.floating_layer.covers_below() {
+            windows.extend(top);
+        }
+        if !is_focused || is_animating {
+            windows.extend(self.floating_layer.visible().map(|m| m.active_window()));
+            windows.extend(self.tiling_layer.mapped().map(|(m, _)| m.active_window()));
+        }
+        windows
+    }
+
     pub fn len(&self) -> usize {
         self.floating_layer.mapped().count()
             + self.tiling_layer.mapped().count()

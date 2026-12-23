@@ -1410,11 +1410,7 @@ impl SpaceElement for CosmicStack {
             }
 
             p.windows.iter().enumerate().for_each(|(i, w)| {
-                if i == p.active {
-                    w.set_suspended(false);
-                } else {
-                    w.set_suspended(true);
-                }
+                w.set_suspended(i != p.active || w.is_out_of_sight());
                 w.send_configure();
 
                 SpaceElement::refresh(w)

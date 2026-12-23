@@ -284,6 +284,18 @@ impl Recents {
         placement
     }
 
+    /// The windows that are on screen when the row has settled
+    pub fn near_middle(&self) -> impl Iterator<Item = &CosmicSurface> {
+        let middle = match self.position {
+            Value::Held(position) => position,
+            Value::Gliding(glide) => glide.target(),
+        };
+        let near = move |idx: usize| (idx as f64 - middle).abs() <= 1.0;
+        (self.cards.iter().enumerate())
+            .filter(move |(idx, _)| near(*idx))
+            .map(|(_, card)| &card.window)
+    }
+
     fn is_visible(&self, placement: &Placement) -> bool {
         let width = self.size().w as f64;
         placement.offset.x.abs() < width * (1.0 + placement.scale) / 2.0
