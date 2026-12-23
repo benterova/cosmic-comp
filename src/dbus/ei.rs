@@ -76,6 +76,10 @@ impl Ei {
 
     #[zbus(signal)]
     async fn deactivated(ctx: SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The keyboard has to go, also if the user has opened it.
+    #[zbus(signal)]
+    async fn hide(ctx: SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 #[derive(Debug)]
@@ -119,6 +123,14 @@ impl EiState {
     pub fn deactivated(&self) {
         let signal_context = SignalEmitter::new(&self.conn, "/com/system76/CosmicComp/Ei").unwrap();
         let future = Ei::deactivated(signal_context);
+        let _ = self.executor.schedule(async {
+            let _ = future.await;
+        });
+    }
+
+    pub fn hide(&self) {
+        let signal_context = SignalEmitter::new(&self.conn, "/com/system76/CosmicComp/Ei").unwrap();
+        let future = Ei::hide(signal_context);
         let _ = self.executor.schedule(async {
             let _ = future.await;
         });

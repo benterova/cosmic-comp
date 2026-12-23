@@ -15,7 +15,6 @@ use crate::{
     state::State,
     wayland::handlers::xdg_shell::PopupGrabData,
 };
-use calloop::timer::{TimeoutAction, Timer};
 use cosmic_comp_config::EdgeSwipeAction;
 use smithay::{
     backend::input::{InputTime, KeyState},
@@ -24,20 +23,15 @@ use smithay::{
         Seat,
         keyboard::{FilterResult, Keycode},
     },
-    output::Output,
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::SERIAL_COUNTER,
     wayland::seat::WaylandFocus,
 };
-use std::time::Duration;
 
 /// Key codes of the kernel, with the offset that xkb adds
 const KEY_ESC: Keycode = Keycode::new(1 + 8);
 const KEY_LEFTALT: Keycode = Keycode::new(56 + 8);
 const KEY_LEFT: Keycode = Keycode::new(105 + 8);
-
-/// How long the on-screen keyboard has to go away by itself
-const KEYBOARD_TIMEOUT: Duration = Duration::from_millis(300);
 
 impl State {
     pub fn go_back(&mut self, seat: &Seat<State>, time: InputTime) {
@@ -55,9 +49,9 @@ impl State {
             } else {
                 self.run_edge_swipe_action(action, seat, time);
             }
-        } else if dismiss_popup(seat) {
         } else if has(Style::FromBottom) {
-            self.hide_keyboard(seat, &output);
+            self.osk_close();
+        } else if dismiss_popup(seat) {
         } else if self.common.shell.read().motion.has_open_recents(&output) {
             self.leave_recents(seat, &output);
         } else if has(Style::Grow) {
@@ -89,27 +83,6 @@ impl State {
                 FilterResult::<()>::Forward
             });
         }
-    }
-
-    fn hide_keyboard(&mut self, seat: &Seat<State>, output: &Output) {
-        if let Some(ei_state) = self.common.dbus_state.ei_state() {
-            ei_state.deactivated();
-        }
-        // That is not enough if the user has opened it by hand.
-        let (seat, output) = (seat.clone(), output.clone());
-        let _ = self.common.event_loop_handle.insert_source(
-            Timer::from_duration(KEYBOARD_TIMEOUT),
-            move |_, _, state| {
-                let shell = state.common.shell.read();
-                let still_there = shell.motion.has_layer(&output, &[Style::FromBottom]);
-                drop(shell);
-                if still_there {
-                    let action = EdgeSwipeAction::Spawn("cosmic-osk hide".into());
-                    state.run_edge_swipe_action(action, &seat, InputTime::now());
-                }
-                TimeoutAction::Drop
-            },
-        );
     }
 }
 

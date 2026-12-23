@@ -28,6 +28,7 @@ impl State {
     }
 
     pub fn cancel_client_touches(&mut self) {
+        super::osk::finger_gone();
         let touches = std::mem::take(&mut self.common.client_touches);
         let Some((seat, _)) = touches.values().next().cloned() else {
             return;

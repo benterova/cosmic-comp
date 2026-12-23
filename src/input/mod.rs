@@ -332,6 +332,7 @@ impl State {
         use smithay::backend::input::Event;
         match event {
             InputEvent::DeviceAdded { device } => {
+                self.osk_device_changed(&device, true);
                 let shell = self.common.shell.read();
                 let seat = shell.seats.last_active();
                 let led_state = seat.get_keyboard().unwrap().led_state();
@@ -350,6 +351,7 @@ impl State {
                 }
             }
             InputEvent::DeviceRemoved { device } => {
+                self.osk_device_changed(&device, false);
                 for seat in &mut self.common.shell.read().seats.iter() {
                     let devices = seat.devices();
                     if devices.has_device(&device, &backend_id) {
@@ -1633,15 +1635,6 @@ impl State {
                     let under = State::surface_under(position, &output, &shell)
                         .map(|(target, pos)| (target, pos.as_logical()));
                     let focus_target = State::element_under(position, &output, &shell, &seat);
-                    // Where the touched surface starts, for the on-screen keyboard
-                    let surface_top = match focus_target.as_ref() {
-                        Some(KeyboardFocusTarget::Element(mapped)) => shell
-                            .element_geometry(mapped)
-                            .map(|geometry| f64::from(geometry.loc.y)),
-                        _ => under.as_ref().map(|(_, location)| location.y),
-                    }
-                    .unwrap_or_default();
-
                     std::mem::drop(shell);
 
                     self.common.touch_points += 1;
@@ -1658,11 +1651,6 @@ impl State {
                         return;
                     }
 
-                    if let Some(surface) = focus_target.as_ref().and_then(|t| t.wl_surface()) {
-                        let popup = touched.as_deref().is_some_and(osk::is_popup);
-                        osk::touched(surface.id(), position.as_logical(), surface_top, popup);
-                    }
-
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
                     // change the keyboard focus unless the touch is grabbed, like pointer buttons
@@ -1670,6 +1658,12 @@ impl State {
                         && let Some(target) = focus_target.as_ref()
                     {
                         Shell::set_focus(self, Some(target), &seat, Some(serial), false);
+                    }
+                    // A popup grabs the touch.
+                    if let Some((target, location)) = under.as_ref()
+                        && let Some(surface) = target.wl_surface()
+                    {
+                        self.osk_finger_down(&seat, &surface, *location, position.as_logical());
                     }
                     let known = (seat.clone(), position.as_logical());
                     self.common.client_touches.insert(event.slot(), known);
@@ -1735,7 +1729,7 @@ impl State {
                     {
                         return;
                     }
-                    osk::moved(position.as_logical());
+                    self.osk_finger_moved(position.as_logical());
 
                     if let Some(known) = self.common.client_touches.get_mut(&event.slot()) {
                         known.1 = position.as_logical();

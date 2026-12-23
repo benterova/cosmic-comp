@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
+    input::osk,
     shell::{
         PendingLayer,
         motion::{self, Style},
@@ -37,11 +38,16 @@ impl WlrLayerShellHandler for State {
             .as_ref()
             .and_then(Output::from_resource)
             .unwrap_or_else(|| seat.active_output());
+        let is_keyboard = osk::is_keyboard(&namespace);
         shell.pending_layers.push(PendingLayer {
             surface: LayerSurface::new(surface, namespace),
             output,
             seat,
         });
+        std::mem::drop(shell);
+        if is_keyboard {
+            self.osk_appeared();
+        }
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
@@ -85,6 +91,9 @@ impl WlrLayerShellHandler for State {
             drop(shell);
             if motion::layer_style(layer.namespace()) == Some(Style::FromTop) {
                 self.edge_swipe_sheet_closed(&output);
+            }
+            if osk::is_keyboard(layer.namespace()) {
+                self.osk_disappeared();
             }
         }
     }

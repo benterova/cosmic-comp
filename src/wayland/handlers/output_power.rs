@@ -84,6 +84,9 @@ impl OutputPowerHandler for State {
         for surface in kms_surfaces_for_output(self, output) {
             surface.set_dpms(on);
         }
+        if !on {
+            self.osk_close();
+        }
     }
 }
 
