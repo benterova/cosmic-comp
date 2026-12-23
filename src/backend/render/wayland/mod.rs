@@ -11,9 +11,12 @@ use smithay::{
 };
 use tracing::warn;
 
-use crate::backend::render::{
-    element::AsGlowRenderer,
-    wayland::{blur_effect::BlurElement, clipped_surface::ClippedSurfaceRenderElement},
+use crate::{
+    backend::render::{
+        element::AsGlowRenderer,
+        wayland::{blur_effect::BlurElement, clipped_surface::ClippedSurfaceRenderElement},
+    },
+    shell::tablet,
 };
 
 pub mod blur_effect;
@@ -130,7 +133,10 @@ pub fn push_render_elements_from_surface_tree<R>(
                 passed_main = true;
             }
 
-            if let Ok(Some(elem)) = blur {
+            if let Ok(Some(mut elem)) = blur {
+                if tablet::motion() {
+                    elem = elem.with_alpha(alpha);
+                }
                 if let Some(push_below) = push_below.as_mut()
                     && passed_main
                 {

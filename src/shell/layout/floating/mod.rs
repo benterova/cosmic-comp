@@ -43,6 +43,7 @@ use crate::{
             target::{KeyboardFocusTarget, PointerFocusTarget},
         },
         grabs::{GrabStartData, ReleaseMode, ResizeEdge},
+        motion::{Glide, Style},
     },
     state::State,
     utils::{prelude::*, tween::EaseRectangle},
@@ -89,6 +90,8 @@ enum Animation {
         start: Instant,
         geometry: Rectangle<i32, Local>,
     },
+    /// Fade in while growing into place
+    Open(Glide),
 }
 
 impl Animation {
@@ -98,6 +101,7 @@ impl Animation {
             Animation::Minimize { start, .. } => start,
             Animation::Unminimize { start, .. } => start,
             Animation::Shake { start, .. } => start,
+            Animation::Open(glide) => glide.start(),
         }
     }
 
@@ -120,21 +124,24 @@ impl Animation {
                     / MINIMIZE_ANIMATION_DURATION.as_secs_f32();
                 (percentage * 2.0).min(1.0)
             }
+            Animation::Open(glide) => glide.value(Instant::now()).clamp(0.0, 1.0) as f32,
         }
     }
 
-    fn previous_geometry(&self) -> &Rectangle<i32, Local> {
+    /// `None` if the window is where it belongs, or scaled around its center.
+    fn previous_geometry(&self) -> Option<&Rectangle<i32, Local>> {
         match self {
             Animation::Tiled {
                 previous_geometry, ..
-            } => previous_geometry,
+            } => Some(previous_geometry),
             Animation::Minimize {
                 previous_geometry, ..
-            } => previous_geometry,
+            } => Some(previous_geometry),
             Animation::Unminimize {
                 previous_geometry, ..
-            } => previous_geometry,
-            Animation::Shake { geometry, .. } => geometry,
+            } => Some(previous_geometry),
+            Animation::Shake { geometry, .. } => Some(geometry),
+            Animation::Open(_) => None,
         }
     }
 
@@ -177,8 +184,12 @@ impl Animation {
                 };
                 (ANIMATION_DURATION, target_geometry)
             }
+            Animation::Open(_) => return current_geometry,
         };
-        let previous_rect = *self.previous_geometry();
+        let previous_rect = self
+            .previous_geometry()
+            .copied()
+            .unwrap_or(current_geometry);
         let start = *self.start();
         let now = Instant::now();
         let progress =
@@ -411,7 +422,8 @@ impl FloatingLayout {
                     }
                     Animation::Minimize { .. }
                     | Animation::Tiled { .. }
-                    | Animation::Shake { .. } => {}
+                    | Animation::Shake { .. }
+                    | Animation::Open(_) => {}
                 }
             } else {
                 self.animations.insert(
@@ -1482,6 +1494,7 @@ impl FloatingLayout {
         let was_empty = self.animations.is_empty();
         self.animations.retain(|_, anim| {
             let duration = match anim {
+                Animation::Open(glide) => return !glide.done(Instant::now()),
                 Animation::Tiled { .. } => ANIMATION_DURATION,
                 Animation::Shake { .. } => SHAKE_ANIMATION_DURATION,
                 _ => MINIMIZE_ANIMATION_DURATION,
@@ -1490,6 +1503,23 @@ impl FloatingLayout {
         });
         if self.animations.is_empty() != was_empty {
             self.dirty.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn animate_open(&mut self, mapped: &CosmicMapped) {
+        if self.element_geometry(mapped).is_some() {
+            self.animations.insert(
+                mapped.clone(),
+                Animation::Open(Glide::new(0.0, 1.0, 0.0, Instant::now())),
+            );
+        }
+    }
+
+    /// How far the animation of a window that has just been opened is, from 0 to 1.
+    pub fn openness(&self, mapped: &CosmicMapped) -> f64 {
+        match self.animations.get(mapped) {
+            Some(Animation::Open(glide)) => glide.value(Instant::now()),
+            _ => 1.0,
         }
     }
 
@@ -1551,8 +1581,10 @@ impl FloatingLayout {
             let (geometry, alpha) = self
                 .animations
                 .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
-                .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
+                .map(|anim| (anim.previous_geometry().copied(), alpha * anim.alpha()))
+                .unwrap_or((None, alpha));
+            let geometry =
+                geometry.unwrap_or_else(|| self.space.element_geometry(elem).unwrap().as_local());
 
             let render_location = geometry.loc - elem.geometry().loc.as_local();
             elem.push_popup_render_elements(
@@ -1601,15 +1633,17 @@ impl FloatingLayout {
             .map(|(elem, _)| elem)
             .chain(self.space.elements().rev())
         {
-            let (mut geometry, alpha) = self
+            let (geometry, alpha) = self
                 .animations
                 .get(elem)
-                .map(|anim| (*anim.previous_geometry(), alpha * anim.alpha()))
-                .unwrap_or_else(|| (self.space.element_geometry(elem).unwrap().as_local(), alpha));
+                .map(|anim| (anim.previous_geometry().copied(), alpha * anim.alpha()))
+                .unwrap_or((None, alpha));
+            let mut geometry =
+                geometry.unwrap_or_else(|| self.space.element_geometry(elem).unwrap().as_local());
             let render_location = geometry.loc - elem.geometry().loc.as_local();
 
             let maybe_map = if let Some(anim) = self.animations.get(elem) {
-                let original_geo = anim.previous_geometry();
+                let original_geo = geometry;
                 geometry = anim.geometry(
                     output_geometry,
                     self.space
@@ -1621,20 +1655,24 @@ impl FloatingLayout {
                 );
 
                 let buffer_size = elem.geometry().size;
-                let scale = Scale {
+                let mut scale = Scale {
                     x: geometry.size.w as f64 / buffer_size.w as f64,
                     y: geometry.size.h as f64 / buffer_size.h as f64,
                 };
+                let mut origin = original_geo.loc.as_logical().to_f64();
+                if let Animation::Open(glide) = anim {
+                    let placement =
+                        Style::Grow.placement(geometry.as_logical(), glide.value(Instant::now()));
+                    scale = Scale::from(placement.scale);
+                    origin = placement.center;
+                }
 
                 Some(move |element| match element {
                     CosmicMappedRenderElement::Stack(elem) => {
                         CosmicMappedRenderElement::MovingStack({
                             let rescaled = RescaleRenderElement::from_element(
                                 elem,
-                                original_geo
-                                    .loc
-                                    .as_logical()
-                                    .to_physical_precise_round(output_scale),
+                                origin.to_physical_precise_round(output_scale),
                                 scale,
                             );
 
@@ -1651,10 +1689,7 @@ impl FloatingLayout {
                         CosmicMappedRenderElement::MovingWindow({
                             let rescaled = RescaleRenderElement::from_element(
                                 elem,
-                                original_geo
-                                    .loc
-                                    .as_logical()
-                                    .to_physical_precise_round(output_scale),
+                                origin.to_physical_precise_round(output_scale),
                                 scale,
                             );
 

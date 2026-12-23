@@ -1014,6 +1014,13 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                     }
                 }
             }
+            "tablet_motion" => {
+                let new = get_config::<bool>(&config, "tablet_motion");
+                if new != state.common.config.cosmic_conf.tablet_motion {
+                    state.common.config.cosmic_conf.tablet_motion = new;
+                    state.common.update_config();
+                }
+            }
             "cursor_size" => {
                 let new = get_config::<Option<u32>>(&config, "cursor_size");
                 if new != state.common.config.cosmic_conf.cursor_size {

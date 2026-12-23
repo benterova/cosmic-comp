@@ -66,14 +66,12 @@ impl WlrLayerShellHandler for State {
             .cloned();
 
         if let Some(output) = maybe_output {
-            {
-                let mut map = layer_map_for_output(&output);
-                let layer = map
-                    .layer_for_surface(surface.wl_surface(), WindowSurfaceType::TOPLEVEL)
-                    .unwrap()
-                    .clone();
-                map.unmap_layer(&layer);
-            }
+            let layer = layer_map_for_output(&output)
+                .layer_for_surface(surface.wl_surface(), WindowSurfaceType::TOPLEVEL)
+                .unwrap()
+                .clone();
+            shell.motion.layer_destroyed(&layer, &output);
+            layer_map_for_output(&output).unmap_layer(&layer);
 
             shell.workspaces.recalculate();
 

@@ -33,6 +33,8 @@ use crate::{
         focus::{FocusTarget, Stage, render_input_order, target::WindowGroup},
         grabs::{SeatMenuGrabState, SeatMoveGrabState},
         layout::tiling::ANIMATION_DURATION,
+        motion::{self, Place, Placement, Snapshot},
+        tablet,
         zoom::ZoomState,
     },
     utils::{prelude::*, quirks::workspace_overview_is_open},
@@ -75,7 +77,7 @@ use smithay::{
             sync::SyncPoint,
         },
     },
-    desktop::utils::bbox_from_surface_tree,
+    desktop::{layer_map_for_output, utils::bbox_from_surface_tree},
     input::Seat,
     output::{Output, OutputModeSource, OutputNoMode},
     utils::{
@@ -683,11 +685,12 @@ where
 
     std::mem::drop(shell_guard);
 
-    let element_filter = if workspace_overview_is_open(output) {
-        ElementFilter::LayerShellOnly
-    } else {
-        ElementFilter::All
-    };
+    let element_filter =
+        if workspace_overview_is_open(output) && !shell.read().motion.overview_is_opening(output) {
+            ElementFilter::LayerShellOnly
+        } else {
+            ElementFilter::All
+        };
     let zoom_state = shell.read().zoom_state().cloned();
 
     #[allow(unused_mut)]
@@ -818,20 +821,27 @@ where
         })
         .unwrap_or_else(|| ((0., 0.).into(), 1.));
 
-    let crop_to_output = |element: WorkspaceRenderElement<R>| {
+    let place = |element: WorkspaceRenderElement<R>, placement: &Placement| {
         CropRenderElement::from_element(
             RescaleRenderElement::from_element(
                 element,
-                focal_point
-                    .as_logical()
-                    .to_physical(output.current_scale().fractional_scale())
+                placement
+                    .origin(focal_point.as_logical(), zoom_scale)
+                    .to_physical(scale)
                     .to_i32_round(),
-                zoom_scale,
+                zoom_scale * placement.scale,
             ),
             scale,
             Rectangle::from_size(output_size),
         )
     };
+    let crop_to_output = |element| place(element, &Placement::REST);
+
+    let frame_time = Instant::now();
+    if tablet::motion() {
+        motion::register_renderer(renderer);
+        shell.motion.frame(frame_time);
+    }
 
     render_input_order::<()>(&shell, output, previous, current, element_filter, |stage| {
         match stage {
@@ -845,12 +855,46 @@ where
                     elements.extend(crop_to_output(elem.into()).map(Into::into))
                 })
             }
+            Stage::ClosingLayers(level) => {
+                for (snapshot, location, placement) in
+                    shell
+                        .motion
+                        .closing(output, Place::Layer(level), frame_time)
+                {
+                    for elem in snapshot.elements(
+                        renderer,
+                        location + placement.offset,
+                        scale,
+                        placement.alpha,
+                    ) {
+                        elements.extend(place(elem.into(), &placement).map(Into::into));
+                    }
+                    if let Some(elem) = snapshot.fill_below(
+                        renderer,
+                        output.geometry().size.as_logical(),
+                        &placement,
+                        scale,
+                    ) {
+                        elements.extend(place(elem.into(), &Placement::REST).map(Into::into));
+                    }
+                }
+            }
             Stage::LayerPopup {
+                layer,
                 popup,
                 location,
                 workspace_idx,
-                ..
             } => {
+                let placement = {
+                    let geometry = layer_map_for_output(output).layer_geometry(&layer);
+                    geometry
+                        .and_then(|geometry| {
+                            shell.motion.layer_placement(&layer, geometry, frame_time)
+                        })
+                        .unwrap_or(Placement::REST)
+                };
+                let offset: Point<i32, Physical> =
+                    placement.offset.to_physical_precise_round(scale);
                 let mut geometry = popup.geometry().as_global();
                 geometry.loc += location;
 
@@ -871,10 +915,15 @@ where
                     location
                         .to_local(output)
                         .as_logical()
-                        .to_physical_precise_round(scale),
-                    geometry.to_local(output).as_logical().to_f64(),
+                        .to_physical_precise_round(scale)
+                        + offset,
+                    {
+                        let mut geometry = geometry.to_local(output).as_logical().to_f64();
+                        geometry.loc += placement.offset;
+                        geometry
+                    },
                     Scale::from(scale),
-                    1.0,
+                    placement.alpha,
                     false,
                     radii,
                     None,
@@ -882,7 +931,7 @@ where
                     FRAME_TIME_FILTER,
                     &mut |elem| {
                         elements.extend(
-                            crop_to_output(NamespacedElement::new(elem, namespace).into())
+                            place(NamespacedElement::new(elem, namespace).into(), &placement)
                                 .map(Into::into),
                         )
                     },
@@ -897,6 +946,12 @@ where
                 let mut geometry = layer.geometry().as_global();
                 geometry.loc += location;
                 let geometry = geometry.to_local(output).as_logical();
+                let placement = shell
+                    .motion
+                    .layer_placement(&layer, geometry, frame_time)
+                    .unwrap_or(Placement::REST);
+                let offset: Point<i32, Physical> =
+                    placement.offset.to_physical_precise_round(scale);
 
                 let padded = with_states(layer.wl_surface(), |states| {
                     surface_padding(states).and_then(|padding| pad_rect(geometry, &padding))
@@ -906,6 +961,19 @@ where
                     surface_corners(states, padded.size)
                 })
                 .unwrap_or([0; 4]);
+
+                let moved = |geometry: Rectangle<i32, Logical>| {
+                    let mut geometry = geometry.to_f64();
+                    geometry.loc += placement.offset;
+                    geometry
+                };
+                // The blur of a surface sliding in from the top stays in place, see `fill_below`.
+                let blur_geometry = if placement.offset.y < 0.0 {
+                    padded.to_f64()
+                } else {
+                    moved(padded)
+                };
+                let first = elements.len();
 
                 let namespace = output
                     .user_data()
@@ -919,23 +987,39 @@ where
                     location
                         .to_local(output)
                         .as_logical()
-                        .to_physical_precise_round(scale),
-                    geometry.to_f64(),
+                        .to_physical_precise_round(scale)
+                        + offset,
+                    moved(geometry),
                     Scale::from(scale),
-                    1.0,
+                    placement.alpha,
                     false,
                     radii,
-                    padded.to_f64(),
+                    blur_geometry,
                     blur_strength,
                     FRAME_TIME_FILTER,
                     &mut |elem| {
                         elements.extend(
-                            crop_to_output(NamespacedElement::new(elem, namespace).into())
+                            place(NamespacedElement::new(elem, namespace).into(), &placement)
                                 .map(Into::into),
                         )
                     },
                     None,
                 );
+
+                // The textures are there only now, after the surface has been imported.
+                if placement.offset.y < 0.0
+                    && let Some(elem) = Snapshot::new(layer.wl_surface()).and_then(|snapshot| {
+                        snapshot.fill_below(
+                            renderer,
+                            output.geometry().size.as_logical(),
+                            &placement,
+                            scale,
+                        )
+                    })
+                    && let Some(elem) = place(elem.into(), &Placement::REST)
+                {
+                    elements.insert(first, elem.into());
+                }
             }
             Stage::OverrideRedirect { surface, location } => {
                 if let Some(wl_surface) = surface.wl_surface() {
@@ -1052,6 +1136,20 @@ where
                 );
             }
             Stage::Workspace { workspace, offset } => {
+                for (snapshot, location, placement) in
+                    shell
+                        .motion
+                        .closing(output, Place::Workspace(workspace.handle), frame_time)
+                {
+                    for elem in snapshot.elements(
+                        renderer,
+                        location + offset.to_f64(),
+                        scale,
+                        placement.alpha,
+                    ) {
+                        elements.extend(place(elem.into(), &placement).map(Into::into));
+                    }
+                }
                 workspace.render(
                     renderer,
                     last_active_seat,
@@ -1273,11 +1371,12 @@ where
     let zoom_state = shell_ref.zoom_state().cloned();
     std::mem::drop(shell_ref);
 
-    let element_filter = if workspace_overview_is_open(output) {
-        ElementFilter::LayerShellOnly
-    } else {
-        ElementFilter::All
-    };
+    let element_filter =
+        if workspace_overview_is_open(output) && !shell.read().motion.overview_is_opening(output) {
+            ElementFilter::LayerShellOnly
+        } else {
+            ElementFilter::All
+        };
 
     let mut postprocess_texture = None;
     let result = if !screen_filter.filter.is_noop() {

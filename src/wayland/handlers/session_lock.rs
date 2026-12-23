@@ -32,6 +32,8 @@ impl SessionLockHandler for State {
 
         let ext_session_lock = locker.ext_session_lock().clone();
         locker.lock();
+        // Nothing of the session may still move above the lock screen.
+        shell.motion.clear();
         shell.session_lock = Some(SessionLock {
             ext_session_lock,
             surfaces: HashMap::new(),

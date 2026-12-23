@@ -2853,7 +2853,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
-                    Stage::ZoomUI => {}
+                    Stage::ZoomUI | Stage::ClosingLayers(_) => {}
                     Stage::SessionLock(lock_surface) => {
                         return ControlFlow::Break(Ok(lock_surface
                             .cloned()
@@ -2987,6 +2987,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
+                    Stage::ClosingLayers(_) => {}
                     Stage::ZoomUI => {
                         if let Some(zoom_state) = shell.zoom_state()
                             && let Some((target, loc)) =

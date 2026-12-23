@@ -157,9 +157,15 @@ pub struct BlurElement {
     offset: f64,
     passes: usize,
     uniforms: Vec<Uniform<'static>>,
+    alpha: f32,
 }
 
 impl BlurElement {
+    pub fn with_alpha(mut self, alpha: f32) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
     pub fn from_state<R: ImportAll + AsGlowRenderer>(
         renderer: &mut R,
         state: &mut BlurState,
@@ -307,6 +313,7 @@ impl BlurElement {
                 })
                 .collect(),
             uniforms,
+            alpha: 1.0,
         }))
     }
 }
@@ -353,7 +360,7 @@ impl Element for BlurElement {
     }
 
     fn alpha(&self) -> f32 {
-        1.0
+        self.alpha
     }
 
     fn kind(&self) -> Kind {
@@ -471,7 +478,7 @@ where
                 &damage,
                 opaque_regions,
                 Transform::Normal,
-                1.0,
+                self.alpha,
             )?;
             BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame))
                 .clear_tex_program_override();

@@ -177,6 +177,10 @@ impl CompositorHandler for State {
         client_compositor_state(client)
     }
 
+    fn destroyed(&mut self, surface: &WlSurface) {
+        crate::shell::motion::keep_last_frame(surface);
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
             let mut acquire_point = None;
@@ -265,6 +269,8 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        crate::shell::motion::keep_last_frame(surface);
+
         // first load the buffer for various smithay helper functions (which also initializes the RendererSurfaceState)
         on_commit_buffer_handler::<Self>(surface);
 
@@ -275,6 +281,7 @@ impl CompositorHandler for State {
         let mapped = self.send_initial_configure_and_map(surface);
 
         let mut shell = self.common.shell.write();
+        shell.motion.layer_committed(surface);
 
         // schedule a new render
         if let Some(output) = shell.visible_output_for_surface(surface) {
@@ -367,7 +374,7 @@ impl CompositorHandler for State {
 
         if let Some(output) = layer_output {
             let changed = layer_map_for_output(&output).arrange();
-            if changed {
+            if changed && !shell.motion.defers_resize(&output) {
                 shell.workspaces.recalculate();
             }
         }

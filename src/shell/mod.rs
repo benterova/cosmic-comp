@@ -101,6 +101,7 @@ pub mod element;
 pub mod focus;
 pub mod grabs;
 pub mod layout;
+pub mod motion;
 mod seats;
 pub mod tablet;
 mod workspace;
@@ -124,6 +125,7 @@ use self::{
         floating::{FloatingLayout, ResizeState},
         tiling::{NodeDesc, ResizeForkGrab, TilingLayout},
     },
+    motion::Motion,
 };
 
 const ANIMATION_DURATION: Duration = Duration::from_millis(200);
@@ -314,6 +316,7 @@ pub struct Shell {
     appearance_conf: AppearanceConfig,
     tiling_exceptions: TilingExceptions,
     pending_focus_overrides: Vec<PendingFocusOverride>,
+    pub motion: Motion,
 
     #[cfg(feature = "debug")]
     pub debug_active: bool,
@@ -1631,6 +1634,11 @@ impl Common {
             // This also sends the configure events.
             shell_ref.workspaces.recalculate();
         }
+        tablet::set_motion(self.config.cosmic_conf.tablet_motion);
+        if !tablet::motion() {
+            shell_ref.motion.clear();
+            shell_ref.workspaces.recalculate();
+        }
     }
 
     #[profiling::function]
@@ -1745,6 +1753,7 @@ impl Common {
 impl Shell {
     pub fn new(config: &Config) -> Self {
         tablet::set_mode(config.cosmic_conf.tablet_mode);
+        tablet::set_motion(config.cosmic_conf.tablet_motion);
         let theme = cosmic::theme::system_preference();
 
         let tiling_exceptions = layout::TilingExceptions::new(config.tiling_exceptions.iter());
@@ -1772,6 +1781,7 @@ impl Shell {
             zoom_state: None,
             tiling_exceptions,
             pending_focus_overrides: Vec::new(),
+            motion: Motion::default(),
 
             #[cfg(feature = "debug")]
             debug_active: false,
@@ -2464,9 +2474,13 @@ impl Shell {
                     .get::<crate::backend::render::cursor::CursorState>()
                     .is_some_and(|state| state.lock().unwrap().is_magnifying())
             })
+            || self.motion.is_animating()
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
+        if self.motion.update(Instant::now()) {
+            self.workspaces.recalculate();
+        }
         let mut clients = HashMap::new();
         for set in self.workspaces.sets.values_mut() {
             set.sticky_layer.update_animation_state();
@@ -3207,6 +3221,13 @@ impl Shell {
             self.minimize_request(&window, ModalBehavior::Ignore);
         }
 
+        if tablet::motion()
+            && !should_be_minimized
+            && let Some(workspace) = self.space_for_mut(&mapped)
+        {
+            workspace.floating_layer.animate_open(&mapped);
+        }
+
         let new_target = if should_be_minimized {
             None
         } else if (workspace_output == seat.active_output() && active_handle == workspace_handle)
@@ -3265,11 +3286,70 @@ impl Shell {
             let mut map = layer_map_for_output(&pending.output);
             map.map_layer(&pending.surface).unwrap();
         }
+        self.motion.layer_mapped(&pending.surface, &pending.output);
         // Mapping already arranged the layers, so the next commit sees no change in the exclusive
         // zone. Floating and maximized windows have to be updated here as well.
-        self.workspaces.recalculate();
+        if !self.motion.defers_resize(&pending.output) {
+            self.workspaces.recalculate();
+        }
 
         wants_focus.then(|| pending.surface.into())
+    }
+
+    /// Let a window that is about to be unmapped fade out.
+    pub fn animate_close(&mut self, surface: &WlSurface) {
+        if !tablet::motion() {
+            return;
+        }
+        let Some(workspace) = self
+            .workspaces
+            .sets
+            .values()
+            .map(|set| &set.workspaces[set.active])
+            .find(|workspace| {
+                workspace
+                    .get_fullscreen_surfaces()
+                    .any(|f| &f.surface == surface)
+                    || workspace
+                        .floating_layer
+                        .windows()
+                        .any(|window| &window == surface)
+            })
+        else {
+            return;
+        };
+
+        let (geometry, location, openness) = if let Some(fullscreen) = workspace
+            .get_fullscreen_surfaces()
+            .find(|f| &f.surface == surface)
+        {
+            let geometry = workspace.fullscreen_geometry_for(fullscreen);
+            (geometry, geometry.loc, 1.0)
+        } else {
+            let layer = &workspace.floating_layer;
+            let Some(mapped) = layer
+                .mapped()
+                .find(|mapped| mapped.active_window() == *surface)
+            else {
+                // Hidden in a stack
+                return;
+            };
+            if mapped.stack_ref().is_some_and(|stack| stack.len() > 1) {
+                return;
+            }
+            let geometry = layer.element_geometry(mapped).unwrap();
+            let title_bar = mapped.active_window_offset().as_local();
+            let location = geometry.loc + title_bar - mapped.geometry().loc.as_local();
+            (geometry, location, layer.openness(mapped))
+        };
+        self.motion.window_closed(
+            surface,
+            &workspace.output,
+            workspace.handle,
+            location.as_logical(),
+            geometry.as_logical(),
+            openness,
+        );
     }
 
     pub fn unmap_surface<S>(

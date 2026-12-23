@@ -404,6 +404,7 @@ impl XdgShellHandler for State {
             let output = shell
                 .visible_output_for_surface(surface.wl_surface())
                 .cloned();
+            shell.animate_close(surface.wl_surface());
             let _ = shell.unmap_surface(
                 surface.wl_surface(),
                 &seat,

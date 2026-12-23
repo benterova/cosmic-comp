@@ -39,6 +39,8 @@ pub enum Stage<'a> {
         location: Point<i32, Global>,
         workspace_idx: usize,
     },
+    /// Layer surfaces that are gone, but still fade or slide out. They get no input.
+    ClosingLayers(Layer),
     OverrideRedirect {
         surface: &'a X11Surface,
         location: Point<i32, Global>,
@@ -194,6 +196,8 @@ fn render_input_order_internal<R: 'static>(
             workspace_idx: current.1,
         })?;
     }
+
+    callback(Stage::ClosingLayers(Layer::Overlay))?;
 
     // calculate a bunch of stuff for workspace transitions
 
@@ -415,6 +419,8 @@ fn render_input_order_internal<R: 'static>(
             })?;
         }
     }
+
+    callback(Stage::ClosingLayers(Layer::Top))?;
 
     // sticky windows
     if element_filter != ElementFilter::LayerShellOnly {

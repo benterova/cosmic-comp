@@ -13,6 +13,7 @@ use smithay::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static MODE: AtomicBool = AtomicBool::new(false);
+static MOTION: AtomicBool = AtomicBool::new(false);
 static TOUCH_USED_LAST: AtomicBool = AtomicBool::new(false);
 
 pub fn mode() -> bool {
@@ -22,6 +23,15 @@ pub fn mode() -> bool {
 /// Returns `true` if this changed the mode.
 pub fn set_mode(enabled: bool) -> bool {
     MODE.swap(enabled, Ordering::Relaxed) != enabled
+}
+
+/// Whether windows and shell surfaces are animated, see [`motion`](super::motion).
+pub fn motion() -> bool {
+    mode() && MOTION.load(Ordering::Relaxed)
+}
+
+pub fn set_motion(enabled: bool) {
+    MOTION.store(enabled, Ordering::Relaxed);
 }
 
 /// What clients are told about window management. Clients that respect it hide the buttons for
