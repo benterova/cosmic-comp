@@ -11,7 +11,7 @@ use crate::{
         element::AsGlowRenderer,
     },
     shell::tablet,
-    utils::quirks::WORKSPACE_OVERVIEW_NAMESPACE,
+    utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::protocols::workspace::WorkspaceHandle,
 };
 use smithay::{
@@ -49,6 +49,8 @@ use tracing::info;
 /// Critically damped, so it never swings back. Visually there after 150 ms, at rest after 300 ms.
 const STIFFNESS: f64 = 950.0;
 const EPSILON: f64 = 0.0001;
+/// How long clients get to do what they have been asked for.
+pub const CLIENT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Movement of a value to a target with a natural settle. Starting a new one from
 /// [`value`](Self::value) and [`velocity`](Self::velocity) interrupts it without a jump.
@@ -91,6 +93,10 @@ impl Glide {
     pub fn velocity(&self, now: Instant) -> f64 {
         const STEP: Duration = Duration::from_millis(1);
         (self.value(now + STEP) - self.value(now)) / STEP.as_secs_f64()
+    }
+
+    pub fn target(&self) -> f64 {
+        self.spring.to
     }
 
     pub fn done(&self, now: Instant) -> bool {
@@ -383,7 +389,59 @@ pub fn keep_last_frame(surface: &WlSurface) {
 enum Phase {
     /// Mapped, but nothing to show yet
     Waiting,
+    /// Follows a finger, see [`Motion::pull`]. The glide from 0 to 1 lets it catch up, because the
+    /// finger has already moved on when the client shows up.
+    Following(Glide),
     Moving(Glide),
+}
+
+/// The application on screen, moved by a finger that came from the bottom edge.
+#[derive(Debug)]
+struct AppMotion {
+    output: Output,
+    phase: AppPhase,
+}
+
+/// All values are the distance from the bottom edge, as a part of the output height.
+#[derive(Debug, Clone, Copy)]
+enum AppPhase {
+    Following(f64),
+    /// Waits, out of the way, until the application library or the overview covers it
+    Leaving(Glide),
+    Returning(Glide),
+}
+
+impl AppMotion {
+    fn value(&self, now: Instant) -> f64 {
+        match self.phase {
+            AppPhase::Following(value) => value,
+            AppPhase::Leaving(glide) | AppPhase::Returning(glide) => glide.value(now),
+        }
+    }
+}
+
+/// Where an application is drawn while the finger is at `distance` (part of the output height)
+/// from the bottom edge: it gets smaller, its lower edge stays below the finger, and all of it
+/// stays on the output.
+fn app_placement(output_size: Size<i32, Logical>, distance: f64) -> Placement {
+    let (w, h) = (output_size.w as f64, output_size.h as f64);
+    let distance = distance.clamp(0.0, 0.6);
+    let scale = 1.0 - 1.1 * distance;
+    Placement {
+        offset: Point::new(0.0, h * (1.0 - scale) / 2.0 - h * distance),
+        center: Point::new(w / 2.0, h / 2.0),
+        scale,
+        alpha: 1.0,
+    }
+}
+
+/// How far a sheet from the top reaches down, as a part of the output height. Its client knows
+/// better, but has no way to tell. If the guess is wrong, the sheet runs ahead of or behind the
+/// finger by the difference.
+const SHEET_HEIGHT: f64 = 0.5;
+
+fn pulled_openness(distance: f64) -> f64 {
+    (1.0 - SHEET_HEIGHT + distance).clamp(0.0, 1.0)
 }
 
 #[derive(Debug)]
@@ -429,6 +487,10 @@ struct Stats {
 pub struct Motion {
     layers: Vec<LayerMotion>,
     closing: Vec<Closing>,
+    /// A finger pulls a sheet from the top of this output: how far down it is, as a part of the
+    /// output height
+    pull: Option<(Output, f64)>,
+    app: Option<AppMotion>,
     /// One more frame is needed to show the final state
     dirty: AtomicBool,
     stats: Mutex<Option<Stats>>,
@@ -438,17 +500,24 @@ impl Motion {
     pub fn clear(&mut self) {
         self.layers.clear();
         self.closing.clear();
+        self.pull = None;
+        self.app = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
 
     /// Whether another frame is needed.
     pub fn is_animating(&self) -> bool {
+        let now = Instant::now();
         self.dirty.swap(false, Ordering::SeqCst)
             || !self.closing.is_empty()
-            || self
-                .layers
-                .iter()
-                .any(|motion| matches!(motion.phase, Phase::Moving(_)))
+            || self.layers.iter().any(|motion| match motion.phase {
+                Phase::Waiting => false,
+                Phase::Following(glide) | Phase::Moving(glide) => !glide.done(now),
+            })
+            || self.app.as_ref().is_some_and(|app| match app.phase {
+                AppPhase::Following(_) => false,
+                AppPhase::Leaving(glide) | AppPhase::Returning(glide) => !glide.done(now),
+            })
     }
 
     /// Forget what has arrived. Returns `true` if a surface with an exclusive zone has arrived and
@@ -456,18 +525,40 @@ impl Motion {
     pub fn update(&mut self, now: Instant) -> bool {
         let count = self.layers.len() + self.closing.len();
         let mut zone_changed = false;
-        self.layers.retain(|motion| {
+        self.layers.retain_mut(|motion| {
+            if let Phase::Moving(glide) = motion.phase
+                && glide.target() == 0.0
+                && glide.done(now)
+                && now.duration_since(glide.start) > CLIENT_TIMEOUT
+            {
+                // The client was asked to close this, but did not. It must not stay there unseen.
+                motion.phase = Phase::Moving(Glide::new(0.0, 1.0, 0.0, now));
+            }
             let keep = motion.layer.alive()
-                && !matches!(motion.phase, Phase::Moving(glide) if glide.done(now));
+                && !matches!(motion.phase, Phase::Moving(glide)
+                    if glide.done(now) && glide.target() != 0.0);
             zone_changed |= !keep && motion.style == Style::FromBottom;
             keep
         });
         self.closing.retain(|closing| !closing.glide.done(now));
-        if self.layers.len() + self.closing.len() != count {
+        let mut arrived = self.layers.len() + self.closing.len() != count;
+        if let Some(app) = &self.app {
+            let done = match app.phase {
+                AppPhase::Following(_) => false,
+                AppPhase::Leaving(_) => self.is_covered(&app.output),
+                AppPhase::Returning(glide) => glide.done(now),
+            };
+            if done {
+                self.app = None;
+                arrived = true;
+            }
+        }
+        if arrived {
             self.dirty.store(true, Ordering::SeqCst);
         }
         if self.layers.is_empty()
             && self.closing.is_empty()
+            && self.app.is_none()
             && let Some(stats) = self.stats.lock().unwrap().take()
         {
             info!(
@@ -483,8 +574,8 @@ impl Motion {
 
     /// Count a rendered frame.
     pub fn frame(&self, now: Instant) {
-        let moves = |motion: &LayerMotion| matches!(motion.phase, Phase::Moving(_));
-        if self.closing.is_empty() && !self.layers.iter().any(moves) {
+        let moves = |motion: &LayerMotion| !matches!(motion.phase, Phase::Waiting);
+        if self.closing.is_empty() && self.app.is_none() && !self.layers.iter().any(moves) {
             return;
         }
         let mut stats = self.stats.lock().unwrap();
@@ -535,7 +626,128 @@ impl Motion {
             })
             .map(|idx| self.closing.swap_remove(idx).glide)
             .map_or((0.0, 0.0), |glide| (glide.value(now), glide.velocity(now)));
-        motion.phase = Phase::Moving(Glide::new(from, 1.0, velocity, now));
+        let glide = Glide::new(from, 1.0, velocity, now);
+        let is_pulled = motion.style == Style::FromTop
+            && matches!(&self.pull, Some((output, _)) if *output == motion.output);
+        motion.phase = if is_pulled {
+            Phase::Following(glide)
+        } else {
+            Phase::Moving(glide)
+        };
+    }
+
+    /// How far in place a layer surface is, and how fast that changes.
+    fn openness(&self, motion: &LayerMotion, now: Instant) -> (f64, f64) {
+        match motion.phase {
+            Phase::Waiting => (0.0, 0.0),
+            Phase::Following(glide) => {
+                let pulled = self
+                    .pull
+                    .as_ref()
+                    .map_or(1.0, |(_, distance)| pulled_openness(*distance));
+                (glide.value(now) * pulled, glide.velocity(now) * pulled)
+            }
+            Phase::Moving(glide) => (glide.value(now), glide.velocity(now)),
+        }
+    }
+
+    fn has_layer(&self, output: &Output, styles: &[Style]) -> bool {
+        layer_map_for_output(output)
+            .layers()
+            .any(|layer| layer_style(layer.namespace()).is_some_and(|s| styles.contains(&s)))
+    }
+
+    /// Whether the application library or the overview has arrived on top of the windows.
+    fn is_covered(&self, output: &Output) -> bool {
+        let map = layer_map_for_output(output);
+        map.layers().any(|layer| {
+            matches!(
+                layer_style(layer.namespace()),
+                Some(Style::Grow | Style::Shrink)
+            ) && !self.layers.iter().any(|motion| motion.layer == *layer)
+        })
+    }
+
+    /// Whether a sheet from the top can follow the finger: not if it is already there.
+    pub fn can_pull(&self, output: &Output) -> bool {
+        !self.has_layer(output, &[Style::FromTop])
+    }
+
+    /// The finger that pulls a sheet from the top is `distance` below the edge, as a part of the
+    /// output height. The sheet joins in as soon as its client has mapped it.
+    pub fn pull(&mut self, output: &Output, distance: f64) {
+        self.pull = Some((output.clone(), distance));
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The finger is gone. `velocity` is in output heights per second. Returns `true` if a sheet
+    /// followed it; with `open` unset, the client then has to be told to close it.
+    pub fn end_pull(&mut self, open: bool, velocity: f64) -> bool {
+        let now = Instant::now();
+        let followed = self
+            .layers
+            .iter()
+            .position(|motion| matches!(motion.phase, Phase::Following(_)));
+        if let Some(idx) = followed {
+            let (openness, _) = self.openness(&self.layers[idx], now);
+            let target = if open { 1.0 } else { 0.0 };
+            self.layers[idx].phase = Phase::Moving(Glide::new(openness, target, velocity, now));
+        }
+        self.pull = None;
+        self.dirty.store(true, Ordering::SeqCst);
+        followed.is_some()
+    }
+
+    /// Whether the application on screen can follow a finger from the bottom edge.
+    pub fn can_move_app(&self, output: &Output) -> bool {
+        !self.has_layer(output, &[Style::Grow, Style::Shrink])
+    }
+
+    /// The finger that moves the application is `distance` above the bottom edge, as a part of the
+    /// output height.
+    pub fn move_app(&mut self, output: &Output, distance: f64) {
+        self.app = Some(AppMotion {
+            output: output.clone(),
+            phase: AppPhase::Following(distance),
+        });
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Let go of the application: it gets out of the way of what opens next, or returns.
+    pub fn release_app(&mut self, leave: bool, velocity: f64) {
+        let now = Instant::now();
+        if let Some(app) = self.app.as_mut() {
+            let from = app.value(now);
+            app.phase = if leave {
+                AppPhase::Leaving(Glide::new(from, from.max(0.45), velocity, now))
+            } else {
+                AppPhase::Returning(Glide::new(from, 0.0, velocity, now))
+            };
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Bring the application back if nothing has opened after it was moved away.
+    pub fn restore_app(&mut self) {
+        if let Some(app) = &self.app
+            && matches!(app.phase, AppPhase::Leaving(_))
+            && self.can_move_app(&app.output)
+        {
+            self.release_app(false, 0.0);
+        }
+    }
+
+    /// Where to draw the windows on `output` while a finger moves them.
+    pub fn app_placement(&self, output: &Output, now: Instant) -> Option<Placement> {
+        let app = self.app.as_ref().filter(|app| app.output == *output)?;
+        Some(app_placement(
+            output.geometry().size.as_logical(),
+            app.value(now),
+        ))
+    }
+
+    pub fn moves_app(&self, output: &Output) -> bool {
+        self.app.as_ref().is_some_and(|app| app.output == *output)
     }
 
     /// Must be called while the surface is still in the layer map of `output`.
@@ -549,10 +761,10 @@ impl Motion {
             return;
         }
         let now = Instant::now();
-        let (openness, velocity) = match motion.map(|motion| motion.phase) {
+        let (openness, velocity) = match motion {
             None => (1.0, 0.0),
-            Some(Phase::Waiting) => return,
-            Some(Phase::Moving(glide)) => (glide.value(now), glide.velocity(now)),
+            Some(motion) if matches!(motion.phase, Phase::Waiting) => return,
+            Some(motion) => self.openness(&motion, now),
         };
         let Some(style) = layer_style(layer.namespace()) else {
             return;
@@ -609,10 +821,7 @@ impl Motion {
         now: Instant,
     ) -> Option<Placement> {
         let motion = self.layers.iter().find(|motion| motion.layer == *layer)?;
-        let openness = match motion.phase {
-            Phase::Waiting => 0.0,
-            Phase::Moving(glide) => glide.value(now),
-        };
+        let (openness, _) = self.openness(motion, now);
         Some(motion.style.placement(geometry, openness))
     }
 
@@ -699,6 +908,24 @@ mod tests {
         assert_eq!(Style::Grow.placement(geometry, 0.0).alpha, 0.0);
         // Too much speed must not lift the keyboard off its edge.
         assert_eq!(Style::FromBottom.placement(geometry, 1.1).offset.y, 0.0);
+    }
+
+    #[test]
+    fn app_stays_below_the_finger() {
+        let size = Size::new(1280, 800);
+        assert_eq!(
+            app_placement(size, 0.0),
+            Placement {
+                center: Point::new(640.0, 400.0),
+                ..Placement::REST
+            }
+        );
+        for distance in [0.1, 0.3, 0.5] {
+            let app = app_placement(size, distance);
+            let bottom = app.center.y + 400.0 * app.scale + app.offset.y;
+            assert!((bottom - 800.0 * (1.0 - distance)).abs() < 1e-6);
+            assert!(app.center.y - 400.0 * app.scale + app.offset.y >= 0.0);
+        }
     }
 
     #[test]

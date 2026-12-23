@@ -838,6 +838,10 @@ where
     let crop_to_output = |element| place(element, &Placement::REST);
 
     let frame_time = Instant::now();
+    let app = shell
+        .motion
+        .app_placement(output, frame_time)
+        .unwrap_or(Placement::REST);
     if tablet::motion() {
         motion::register_renderer(renderer);
         shell.motion.frame(frame_time);
@@ -1123,11 +1127,11 @@ where
                     theme.cosmic(),
                     scanout_node,
                     &mut |elem| {
-                        if let Some(elem) = crop_to_output(elem) {
+                        if let Some(elem) = place(elem, &app) {
                             elements.push(CosmicElement::Workspace(
                                 RelocateRenderElement::from_element(
                                     elem,
-                                    offset.to_physical_precise_round(scale),
+                                    (offset.to_f64() + app.offset).to_physical_precise_round(scale),
                                     Relocate::Relative,
                                 ),
                             ));
@@ -1160,11 +1164,11 @@ where
                     theme.cosmic(),
                     scanout_node,
                     &mut |elem| {
-                        if let Some(elem) = crop_to_output(elem) {
+                        if let Some(elem) = place(elem, &app) {
                             elements.push(CosmicElement::Workspace(
                                 RelocateRenderElement::from_element(
                                     elem,
-                                    offset.to_physical_precise_round(scale),
+                                    (offset.to_f64() + app.offset).to_physical_precise_round(scale),
                                     Relocate::Relative,
                                 ),
                             ));

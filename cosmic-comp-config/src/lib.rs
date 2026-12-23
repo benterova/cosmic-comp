@@ -197,6 +197,8 @@ pub struct TouchEdgeSwipeConfig {
     pub right: EdgeSwipeAction,
     pub top: EdgeSwipeAction,
     pub bottom: EdgeSwipeAction,
+    /// For a swipe from the bottom that comes to rest before the finger is lifted. Tablet mode only
+    pub bottom_hold: EdgeSwipeAction,
 }
 
 impl Default for TouchEdgeSwipeConfig {
@@ -209,6 +211,7 @@ impl Default for TouchEdgeSwipeConfig {
             right: EdgeSwipeAction::None,
             top: EdgeSwipeAction::None,
             bottom: EdgeSwipeAction::None,
+            bottom_hold: EdgeSwipeAction::None,
         }
     }
 }

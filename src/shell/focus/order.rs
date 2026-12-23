@@ -233,7 +233,9 @@ fn render_input_order_internal<R: 'static>(
     } else {
         focus_stack_is_valid_fullscreen && !overview_is_open
     };
-    let has_fullscreen = fullscreen.is_some() && !overview_is_open;
+    // A fullscreen window that is moved by a finger reveals what is below it.
+    let has_fullscreen =
+        fullscreen.is_some() && !overview_is_open && !shell.motion.moves_app(output);
 
     let (previous, current_offset) = match previous.as_ref() {
         Some((previous, previous_idx, start)) => {

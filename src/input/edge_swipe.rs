@@ -6,8 +6,15 @@
 //! is. Moving inward far enough runs the action configured for that edge. Everything else (a tap,
 //! a long press, a drag along the edge) is replayed to the client, so controls at the edge, such
 //! as panel buttons, keep working.
+//!
+//! In tablet mode, what opens follows the finger: a sheet from the top, or the application on
+//! screen, which makes room for the application library or the workspace overview.
 
-use crate::{shell::SeatExt, state::State, utils::prelude::*};
+use crate::{
+    shell::{SeatExt, motion::CLIENT_TIMEOUT, tablet},
+    state::State,
+    utils::prelude::*,
+};
 use calloop::{
     RegistrationToken,
     timer::{TimeoutAction, Timer},
@@ -23,7 +30,10 @@ use smithay::{
     output::Output,
     utils::{Point, Rectangle, SERIAL_COUNTER},
 };
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// How long a finger may rest at the edge before it counts as a normal touch.
 const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
@@ -77,6 +87,60 @@ impl Edge {
     }
 }
 
+/// How far to move inward until something starts to follow the finger.
+const TRACKING_DISTANCE: f64 = 24.0;
+/// The speed is measured over this time. A finger that rests longer has none.
+const VELOCITY_WINDOW: Duration = Duration::from_millis(80);
+/// Movement while a finger counts as resting, in logical pixels.
+const REST_JITTER: f64 = 8.0;
+
+/// What follows the finger, and how fast it goes.
+#[derive(Debug)]
+struct Tracking {
+    /// Time and distance from the edge as a part of the output height
+    samples: VecDeque<(Instant, f64)>,
+    /// Where the finger was when the hold timer started
+    rest: f64,
+}
+
+impl Tracking {
+    fn new() -> Self {
+        Tracking {
+            samples: VecDeque::new(),
+            rest: f64::MIN,
+        }
+    }
+
+    fn add(&mut self, now: Instant, distance: f64) {
+        self.samples.push_back((now, distance));
+        while self.samples.len() > 2 && now - self.samples[0].0 > VELOCITY_WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    fn distance(&self) -> f64 {
+        self.samples.back().map_or(0.0, |(_, distance)| *distance)
+    }
+
+    /// Output heights per second, away from the edge
+    fn velocity(&self, now: Instant) -> f64 {
+        let (Some((start, from)), Some((end, to))) = (self.samples.front(), self.samples.back())
+        else {
+            return 0.0;
+        };
+        if now - *end > VELOCITY_WINDOW || end == start {
+            return 0.0;
+        }
+        // Not below one frame, to not divide by next to nothing
+        (to - from) / (*end - *start).as_secs_f64().max(0.016)
+    }
+
+    /// Whether the swipe goes through: where the finger would get in a moment decides.
+    fn goes_through(&self, now: Instant) -> bool {
+        self.distance() + 0.15 * self.velocity(now) > 0.12
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     /// Not decided yet, keep holding the touch back
@@ -111,6 +175,10 @@ pub struct EdgeSwipe {
     last: Point<f64, Global>,
     /// The action has run; ignore the finger until it is lifted
     done: bool,
+    /// Set as long as something follows the finger
+    tracking: Option<Tracking>,
+    /// Runs out when the finger rests: before the swipe is recognized it becomes a normal touch,
+    /// while something follows it `bottom_hold` runs
     hold_timer: Option<RegistrationToken>,
 }
 
@@ -165,6 +233,7 @@ impl State {
             start: position,
             last: position,
             done: false,
+            tracking: None,
             hold_timer,
         });
         true
@@ -177,7 +246,16 @@ impl State {
         position: Point<f64, Global>,
         time: InputTime,
     ) -> bool {
-        let distance = self.common.config.cosmic_conf.touch_edge_swipes.distance as f64;
+        let mut distance = self.common.config.cosmic_conf.touch_edge_swipes.distance as f64;
+        let tracks = match &self.common.edge_swipe {
+            Some(swipe) if swipe.slot == slot && !swipe.done => {
+                self.edge_swipe_can_track(swipe.edge, &swipe.output)
+            }
+            _ => false,
+        };
+        if tracks {
+            distance = distance.min(TRACKING_DISTANCE);
+        }
         let Some(swipe) = self
             .common
             .edge_swipe
@@ -188,6 +266,7 @@ impl State {
         };
         swipe.last = position;
         if swipe.done {
+            self.edge_swipe_track();
             return true;
         }
 
@@ -201,6 +280,14 @@ impl State {
                     self.common.event_loop_handle.remove(token);
                 }
                 seat.set_active_output(&swipe.output.clone());
+                if tracks {
+                    swipe.tracking = Some(Tracking::new());
+                    self.edge_swipe_track();
+                    if edge == Edge::Bottom {
+                        // What to open is known only when the finger is lifted or rests.
+                        return true;
+                    }
+                }
                 let action = edge
                     .action(&self.common.config.cosmic_conf.touch_edge_swipes)
                     .clone();
@@ -215,6 +302,7 @@ impl State {
         match &self.common.edge_swipe {
             Some(swipe) if swipe.slot == slot => {
                 if swipe.done {
+                    self.edge_swipe_release(false, time);
                     self.common.edge_swipe = None;
                     true
                 } else {
@@ -228,6 +316,7 @@ impl State {
     }
 
     pub fn edge_swipe_cancel(&mut self) {
+        self.edge_swipe_release(true, InputTime::now());
         if let Some(token) = self
             .common
             .edge_swipe
@@ -236,6 +325,143 @@ impl State {
         {
             self.common.event_loop_handle.remove(token);
         }
+    }
+
+    /// Whether something can follow a finger from this edge.
+    fn edge_swipe_can_track(&self, edge: Edge, output: &Output) -> bool {
+        if !tablet::motion() {
+            return false;
+        }
+        let shell = self.common.shell.read();
+        match edge {
+            Edge::Top => shell.motion.can_pull(output),
+            Edge::Bottom => {
+                matches!(
+                    self.common.config.cosmic_conf.touch_edge_swipes.bottom,
+                    EdgeSwipeAction::AppLibrary | EdgeSwipeAction::WorkspaceOverview
+                ) && shell.motion.can_move_app(output)
+            }
+            Edge::Left | Edge::Right => false,
+        }
+    }
+
+    /// Move what follows the finger to where the finger is.
+    fn edge_swipe_track(&mut self) {
+        let holds =
+            self.common.config.cosmic_conf.touch_edge_swipes.bottom_hold != EdgeSwipeAction::None;
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        let Some(tracking) = swipe.tracking.as_mut() else {
+            return;
+        };
+        let output = swipe.output.geometry().to_f64();
+        let distance = match swipe.edge {
+            Edge::Top => swipe.last.y - output.loc.y,
+            _ => output.loc.y + output.size.h - swipe.last.y,
+        }
+        .max(0.0);
+        tracking.add(Instant::now(), distance / output.size.h);
+
+        let mut shell = self.common.shell.write();
+        if swipe.edge == Edge::Top {
+            shell.motion.pull(&swipe.output, tracking.distance());
+        } else {
+            shell.motion.move_app(&swipe.output, tracking.distance());
+            if holds && (distance - tracking.rest).abs() > REST_JITTER {
+                tracking.rest = distance;
+                if let Some(token) = swipe.hold_timer.take() {
+                    self.common.event_loop_handle.remove(token);
+                }
+                swipe.hold_timer = self
+                    .common
+                    .event_loop_handle
+                    .insert_source(Timer::from_duration(HOLD_TIMEOUT), |_, _, state| {
+                        state.edge_swipe_rests();
+                        TimeoutAction::Drop
+                    })
+                    .ok();
+            }
+        }
+        drop(shell);
+        self.backend.schedule_render(&swipe.output);
+    }
+
+    /// The finger has come to rest while it moves the application.
+    fn edge_swipe_rests(&mut self) {
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        swipe.hold_timer = None;
+        let far_enough = swipe
+            .tracking
+            .as_ref()
+            .is_some_and(|tracking| tracking.goes_through(Instant::now()));
+        if !far_enough {
+            return;
+        }
+        swipe.tracking = None;
+        let seat = swipe.seat.clone();
+        let action = self
+            .common
+            .config
+            .cosmic_conf
+            .touch_edge_swipes
+            .bottom_hold
+            .clone();
+        self.edge_swipe_app_leaves(0.0);
+        self.run_edge_swipe_action(action, &seat, InputTime::now());
+    }
+
+    fn edge_swipe_app_leaves(&mut self, velocity: f64) {
+        self.common.shell.write().motion.release_app(true, velocity);
+        let _ = self.common.event_loop_handle.insert_source(
+            Timer::from_duration(CLIENT_TIMEOUT),
+            |_, _, state| {
+                state.common.shell.write().motion.restore_app();
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    /// The finger is gone: let what followed it settle.
+    fn edge_swipe_release(&mut self, cancelled: bool, time: InputTime) {
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        let Some(tracking) = swipe.tracking.take() else {
+            return;
+        };
+        if let Some(token) = swipe.hold_timer.take() {
+            self.common.event_loop_handle.remove(token);
+        }
+        let now = Instant::now();
+        let velocity = tracking.velocity(now);
+        let through = !cancelled && tracking.goes_through(now);
+        let (edge, seat, output) = (swipe.edge, swipe.seat.clone(), swipe.output.clone());
+
+        let run = if edge == Edge::Top {
+            let mut shell = self.common.shell.write();
+            // The action has already run, a second time closes what it has opened.
+            shell.motion.end_pull(through, velocity) && !through
+        } else if through {
+            self.edge_swipe_app_leaves(velocity);
+            true
+        } else {
+            self.common
+                .shell
+                .write()
+                .motion
+                .release_app(false, velocity);
+            false
+        };
+        if run {
+            let action = edge
+                .action(&self.common.config.cosmic_conf.touch_edge_swipes)
+                .clone();
+            self.run_edge_swipe_action(action, &seat, time);
+        }
+        self.backend.schedule_render(&output);
     }
 
     /// Stop holding the touch back and deliver it to whatever is below it.
@@ -359,6 +585,29 @@ mod tests {
         assert_eq!(judge(650.0, 735.0), Verdict::Swipe);
         // Along the edge, for example dragging in a dock
         assert_eq!(judge(700.0, 790.0), Verdict::Touch);
+    }
+
+    #[test]
+    fn distance_and_speed_decide_where_it_settles() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let track = |samples: &[(u64, f64)]| {
+            let mut tracking = Tracking::new();
+            for (ms, distance) in samples {
+                tracking.add(at(*ms), *distance);
+            }
+            tracking
+        };
+        // A short flick
+        assert!(track(&[(0, 0.03), (16, 0.05), (32, 0.08)]).goes_through(at(40)));
+        // The same way, but at rest
+        assert!(!track(&[(0, 0.03), (300, 0.08), (600, 0.08)]).goes_through(at(600)));
+        // Far out and left there
+        assert!(track(&[(0, 0.03), (300, 0.4)]).goes_through(at(1000)));
+        // Far out and thrown back
+        assert!(!track(&[(0, 0.4), (16, 0.35), (32, 0.25), (48, 0.15)]).goes_through(at(50)));
+        // A single sample has no speed
+        assert_eq!(track(&[(0, 0.4)]).velocity(at(0)), 0.0);
     }
 
     #[test]
