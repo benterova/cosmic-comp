@@ -98,6 +98,7 @@ pub mod back;
 pub mod edge_swipe;
 pub mod gestures;
 pub mod osk;
+pub mod swipe_up;
 pub mod tablet_emu;
 
 /// Identifies the input backend instance an event came from, used to disambiguate device ids
@@ -268,7 +269,10 @@ mod screen_off_tests {
 
     #[test]
     fn only_a_press_wakes_and_volume_keys_do_not() {
-        assert_eq!(ScreenOffInput::of_key(116 + 8, true), ScreenOffInput::WakeOnly);
+        assert_eq!(
+            ScreenOffInput::of_key(116 + 8, true),
+            ScreenOffInput::WakeOnly
+        );
         assert_eq!(ScreenOffInput::of_key(116 + 8, false), ScreenOffInput::Pass);
         assert_eq!(ScreenOffInput::of_key(115 + 8, true), ScreenOffInput::Pass);
     }

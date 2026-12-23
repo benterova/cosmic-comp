@@ -21,7 +21,6 @@ window-menu-unstack-all = Unstack windows
 window-menu-unstack = Unstack window
 window-menu-sticky = Sticky window
 window-menu-close = Close
-release-to-close = Release to close
 window-menu-close-all = Close all windows
 window-menu-resize-edge-top = Top
 window-menu-resize-edge-left = Left

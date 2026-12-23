@@ -851,11 +851,6 @@ where
         .motion
         .app_placement(output, frame_time)
         .unwrap_or(Placement::REST);
-    if let Some((label, center, alpha)) = shell.motion.close_label(output, frame_time) {
-        label.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
-            elements.push(CosmicElement::Zoom(elem))
-        });
-    }
     if let Some((arrow, center, armed)) = shell.motion.back_arrow(output, frame_time) {
         arrow.push_render_elements(renderer, center, scale, armed, &mut |elem| {
             elements.push(CosmicElement::Zoom(elem))

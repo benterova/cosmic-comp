@@ -8,13 +8,17 @@
 //! as panel buttons, keep working.
 //!
 //! In tablet mode, what opens follows the finger: a sheet from the top, or the application on
-//! screen, which makes room for the application library or the workspace overview.
+//! screen, which gives way to the home screen or the workspace overview. See [`swipe_up`] for what
+//! a finger from the bottom edge does.
+//!
+//! [`swipe_up`]: super::swipe_up
 
+use super::swipe_up::{SwipeUp, Target, tuning};
 use crate::{
     backend::render::gesture_bar::shows_fullscreen,
     shell::{
         CosmicSurface, SeatExt,
-        element::gesture::{BackArrow, CloseLabel},
+        element::gesture::BackArrow,
         focus::target::KeyboardFocusTarget,
         home,
         motion::{CLIENT_TIMEOUT, Page, Snapshot, Style},
@@ -44,6 +48,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
+use tracing::info;
 
 /// How long a finger may rest at the edge before it counts as a normal touch.
 const HOLD_TIMEOUT: Duration = Duration::from_millis(250);
@@ -113,11 +118,6 @@ impl Edge {
 const TRACKING_DISTANCE: f64 = 24.0;
 /// The speed is measured over this time. A finger that rests longer has none.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(80);
-/// Movement while a finger counts as resting, in logical pixels.
-const REST_JITTER: f64 = 8.0;
-
-/// How far the next application must have come to stay, in pages, with [`LOOKAHEAD`] added.
-const PAGE_THRESHOLD: f64 = 0.2;
 /// The finger is taken to go on for so many seconds when it is lifted.
 const LOOKAHEAD: f64 = 0.15;
 
@@ -125,8 +125,9 @@ const LOOKAHEAD: f64 = 0.15;
 enum Follows {
     /// A sheet from the top
     Sheet,
-    /// The application on screen, which gets out of the way
-    App,
+    /// The application on screen, which gets out of the way. It is in its place with the finger
+    /// at `start`.
+    App { start: f64 },
     /// Nothing, because the home screen is there already
     Home,
     /// The arrow at the left or the right edge
@@ -149,13 +150,8 @@ struct Tracking {
     /// screen has moved to the right as a part of its width, or for the arrow which part of the
     /// configured distance the finger has moved inward
     samples: VecDeque<(Instant, f64)>,
-    /// Where the finger was when the hold timer started
-    rest: f64,
-    /// The finger has rested, so letting go opens `bottom_hold`
-    rested: bool,
-    close: Close,
-    /// Whether there is an application that can be closed
-    can_close: bool,
+    /// Whether letting go of the arrow goes back
+    armed: bool,
 }
 
 impl Tracking {
@@ -163,10 +159,7 @@ impl Tracking {
         Tracking {
             follows,
             samples: VecDeque::new(),
-            rest: f64::MIN,
-            rested: false,
-            close: Close::No,
-            can_close: false,
+            armed: false,
         }
     }
 
@@ -204,69 +197,10 @@ impl Tracking {
         let velocity = self.velocity(now);
         velocity > -2.0 && self.distance() + LOOKAHEAD * velocity >= 1.0
     }
-
-    /// Which application to settle on: -1 for the one on the left, 1 for the one on the right.
-    fn page(&self, now: Instant) -> i32 {
-        let Follows::Pages {
-            offset,
-            left,
-            right,
-            ..
-        } = self.follows
-        else {
-            return 0;
-        };
-        // Only what this finger did counts, not where the last one has left the applications.
-        let moved = self.distance() - offset;
-        let ahead = moved + LOOKAHEAD * self.velocity(now);
-        // Throwing back what has come in is no way to the other side.
-        if left && moved > 0.0 && ahead > PAGE_THRESHOLD {
-            -1
-        } else if right && moved < 0.0 && ahead < -PAGE_THRESHOLD {
-            1
-        } else {
-            0
-        }
-    }
 }
 
-/// An application dragged up this far, as a part of the output height, can be closed.
-const CLOSE_DISTANCE: f64 = 0.7;
-/// Back below this it is not closed. The finger does not come to rest here by accident either: a
-/// hold opens `bottom_hold` only below.
-const KEEP_DISTANCE: f64 = 0.62;
-/// It has to stay up there this long, so that a long and fast swipe still goes home.
-const CLOSE_DELAY: Duration = Duration::from_millis(150);
-/// Going down this fast when the finger is lifted takes it back, in output heights per second.
-const THROW_BACK: f64 = -1.0;
-/// Once it has rested, only a finger this fast does something else than open `bottom_hold`.
-const THROW_ON: f64 = 1.0;
-/// How long to wait for a client to close its window
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(1200);
-const CLOSE_POLL: Duration = Duration::from_millis(40);
 /// Long enough to be felt, too short to be heard
-const VIBRATION: Duration = Duration::from_millis(30);
 const TICK: Duration = Duration::from_millis(12);
-
-/// Whether letting go closes the application
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Close {
-    No,
-    /// It is far enough up, but has only just got there
-    Soon,
-    Armed,
-}
-
-impl Close {
-    /// The finger has moved to `distance`. Only time makes `Armed` out of `Soon`.
-    fn moved(self, distance: f64) -> Close {
-        match self {
-            Close::No if distance >= CLOSE_DISTANCE => Close::Soon,
-            _ if distance < KEEP_DISTANCE => Close::No,
-            close => close,
-        }
-    }
-}
 
 /// What is above the gesture bar
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,8 +258,10 @@ pub struct EdgeSwipe {
     done: bool,
     /// Set as long as something follows the finger
     tracking: Option<Tracking>,
+    /// What a finger from the bottom edge does
+    up: Option<SwipeUp>,
     /// Runs out when the finger rests: before the swipe is recognized it becomes a normal touch,
-    /// while something follows it `bottom_hold` runs
+    /// while something follows it it has paused
     hold_timer: Option<RegistrationToken>,
 }
 
@@ -419,6 +355,7 @@ impl State {
             in_bar,
             done: false,
             tracking: None,
+            up: (edge == Edge::Bottom).then(|| SwipeUp::new(position, time)),
             hold_timer,
         });
         true
@@ -438,9 +375,8 @@ impl State {
             }
             _ => false,
         };
-        if tracks {
-            distance = distance.min(TRACKING_DISTANCE);
-        }
+        let may_pause =
+            self.common.config.cosmic_conf.touch_edge_swipes.bottom_hold != EdgeSwipeAction::None;
         let Some(swipe) = self
             .common
             .edge_swipe
@@ -450,6 +386,15 @@ impl State {
             return false;
         };
         swipe.last = position;
+        if tracks {
+            distance = distance.min(match swipe.edge {
+                Edge::Bottom => JITTER,
+                _ => TRACKING_DISTANCE,
+            });
+        }
+        if let Some(up) = swipe.up.as_mut() {
+            up.add(time, position, may_pause);
+        }
         if swipe.done {
             self.edge_swipe_track();
             return true;
@@ -484,14 +429,14 @@ impl State {
                         _ if goes_home && shell.shows_home(output, &seat) => {
                             Tracking::new(Follows::Home)
                         }
-                        _ => Tracking {
-                            can_close: shell
-                                .active_space(output)
-                                .is_some_and(|w| shell.app_on(w, &seat).is_some()),
-                            ..Tracking::new(Follows::App)
-                        },
+                        _ => Tracking::new(Follows::App {
+                            start: swipe.start.x,
+                        }),
                     });
                     drop(shell);
+                    if edge == Edge::Bottom {
+                        self.edge_swipe_watch_rest();
+                    }
                     self.edge_swipe_track();
                     if edge != Edge::Top {
                         // What to do is known only when the finger is lifted or rests.
@@ -629,18 +574,10 @@ impl State {
         self.edge_swipe_track();
     }
 
-    /// The finger has let go of the applications: settle on the nearest one.
-    fn edge_swipe_settle(
-        &mut self,
-        tracking: Tracking,
-        cancelled: bool,
-        seat: &Seat<State>,
-        output: &Output,
-        now: Instant,
-    ) {
-        let velocity = tracking.velocity(now);
+    /// The finger has let go of the applications: settle on the one at `side`. `velocity` is in
+    /// pages per second.
+    fn edge_swipe_settle(&mut self, side: i32, velocity: f64, seat: &Seat<State>, output: &Output) {
         let mut shell = self.common.shell.write();
-        let side = if cancelled { 0 } else { tracking.page(now) };
         let (older, newer) = shell.quick_switch_neighbours(output, seat);
         let next = match side {
             -1 => older,
@@ -683,8 +620,11 @@ impl State {
 
     /// Move what follows the finger to where the finger is.
     fn edge_swipe_track(&mut self) {
-        let holds =
-            self.common.config.cosmic_conf.touch_edge_swipes.bottom_hold != EdgeSwipeAction::None;
+        let can_go_up = self
+            .common
+            .edge_swipe
+            .as_ref()
+            .is_some_and(|swipe| self.edge_swipe_can_track(swipe.edge, &swipe.output));
         let Some(swipe) = self.common.edge_swipe.as_mut() else {
             return;
         };
@@ -692,6 +632,20 @@ impl State {
             return;
         };
         let output = swipe.output.geometry().to_f64();
+        let mut watch_rest = false;
+        if let Follows::Pages { start, offset, .. } = tracking.follows
+            && can_go_up
+            && let Some(up) = &swipe.up
+            && up.height() >= tuning::MIN_HEIGHT
+            && !up.is_sideways()
+        {
+            // The finger turns upwards: from here on the application goes with it.
+            tracking.follows = Follows::App {
+                start: start - offset * output.size.w,
+            };
+            tracking.samples.clear();
+            watch_rest = true;
+        }
         if let Follows::Pages {
             start,
             offset,
@@ -718,10 +672,10 @@ impl State {
             tracking.add(now, inward.max(0.0) / needed.max(1) as f64);
             // Without the speed: the arrow must not promise what a stop would take back.
             let armed = tracking.distance() >= 1.0;
-            if armed && tracking.close != Close::Armed {
+            if armed && !tracking.armed {
                 self.backend.vibrate(TICK);
             }
-            tracking.close = if armed { Close::Armed } else { Close::No };
+            tracking.armed = armed;
             let mut shell = self.common.shell.write();
             let theme = shell.theme().clone();
             shell.motion.pull_back(
@@ -738,7 +692,8 @@ impl State {
         }
         let distance = match swipe.edge {
             Edge::Top => swipe.last.y - output.loc.y,
-            _ => output.loc.y + output.size.h - swipe.last.y,
+            // Without the jitter, so that nothing jumps when it starts to move
+            _ => swipe.start.y - swipe.last.y - JITTER,
         }
         .max(0.0);
         tracking.add(Instant::now(), distance / output.size.h);
@@ -746,98 +701,84 @@ impl State {
         let mut shell = self.common.shell.write();
         if swipe.edge == Edge::Top {
             shell.motion.pull(&swipe.output, tracking.distance());
-        } else {
-            if tracking.follows == Follows::App {
-                let aside = swipe.last.x - swipe.start.x;
-                shell
-                    .motion
-                    .move_app(&swipe.output, tracking.distance(), aside);
-            }
-            let close = match tracking.can_close {
-                true => tracking.close.moved(tracking.distance()),
-                false => Close::No,
-            };
-            if close != tracking.close {
-                if tracking.close == Close::Armed {
-                    shell.motion.arm_close(false);
-                }
-                tracking.close = close;
-                if let Some(token) = swipe.hold_timer.take() {
-                    self.common.event_loop_handle.remove(token);
-                }
-                // Coming back down it can rest again.
-                tracking.rest = f64::MIN;
-                if close == Close::Soon {
-                    let theme = shell.theme().clone();
-                    let evlh = self.common.event_loop_handle.clone();
-                    shell
-                        .motion
-                        .prepare_close(|output| CloseLabel::new(output, evlh, theme));
-                    swipe.hold_timer = self
-                        .common
-                        .event_loop_handle
-                        .insert_source(Timer::from_duration(CLOSE_DELAY), |_, _, state| {
-                            state.edge_swipe_arm_close();
-                            TimeoutAction::Drop
-                        })
-                        .ok();
-                }
-            }
-            if holds
-                && !tracking.rested
-                && close == Close::No
-                && (distance - tracking.rest).abs() > REST_JITTER
-            {
-                tracking.rest = distance;
-                if let Some(token) = swipe.hold_timer.take() {
-                    self.common.event_loop_handle.remove(token);
-                }
-                swipe.hold_timer = self
-                    .common
-                    .event_loop_handle
-                    .insert_source(Timer::from_duration(HOLD_TIMEOUT), |_, _, state| {
-                        state.edge_swipe_rests();
-                        TimeoutAction::Drop
-                    })
-                    .ok();
-            }
+        } else if let Follows::App { start } = tracking.follows {
+            shell
+                .motion
+                .move_app(&swipe.output, tracking.distance(), swipe.last.x - start);
         }
         drop(shell);
         self.backend.schedule_render(&swipe.output);
+        if watch_rest {
+            self.edge_swipe_watch_rest();
+        }
+        self.edge_swipe_paused();
     }
 
-    /// The finger has come to rest while it moves the application.
-    fn edge_swipe_rests(&mut self) {
+    /// Notice when nothing is heard of the finger any more.
+    fn edge_swipe_watch_rest(&mut self) {
+        let token = self
+            .common
+            .event_loop_handle
+            .insert_source(Timer::from_duration(tuning::FORCE_PAUSE), |_, _, state| {
+                let config = &state.common.config.cosmic_conf.touch_edge_swipes;
+                let may_pause = config.bottom_hold != EdgeSwipeAction::None;
+                let Some(swipe) = state.common.edge_swipe.as_mut() else {
+                    return TimeoutAction::Drop;
+                };
+                let left = swipe.up.as_mut().and_then(|up| up.rests(may_pause));
+                state.edge_swipe_paused();
+                if state.common.edge_swipe.is_none() {
+                    return TimeoutAction::Drop;
+                }
+                // It goes on: a finger that moves again can come to rest again.
+                TimeoutAction::ToDuration(left.unwrap_or(tuning::FORCE_PAUSE))
+            })
+            .ok();
+        if let Some(swipe) = self.common.edge_swipe.as_mut()
+            && let Some(old) = std::mem::replace(&mut swipe.hold_timer, token)
+        {
+            self.common.event_loop_handle.remove(old);
+        }
+    }
+
+    /// Show whether the finger that comes from the bottom edge has paused, which is whether letting
+    /// go opens the overview.
+    fn edge_swipe_paused(&mut self) {
         let Some(swipe) = self.common.edge_swipe.as_mut() else {
             return;
         };
-        swipe.hold_timer = None;
-        let far_enough = swipe
-            .tracking
-            .as_ref()
-            .is_some_and(|tracking| tracking.goes_through(Instant::now()));
-        if !far_enough {
+        let (Some(tracking), Some(up)) = (swipe.tracking.as_ref(), swipe.up.as_ref()) else {
             return;
-        }
+        };
+        let paused = up.is_paused();
         let (seat, output) = (swipe.seat.clone(), swipe.output.clone());
-        if let Some(tracking) = swipe.tracking.as_mut()
-            && tracking.follows == Follows::App
-        {
-            // The finger stays in control. What is used before the application shows up beside it,
-            // to tell that letting go opens the overview now.
-            tracking.rested = true;
-            let mut shell = self.common.shell.write();
-            let (older, _) = shell.quick_switch_neighbours(&output, &seat);
-            if let Some(page) = older.and_then(|window| page(&shell, &window, &output, -1)) {
-                shell.motion.show_beside(page);
+        match tracking.follows {
+            Follows::Home if paused => {
+                // There is nothing that could follow the finger.
+                swipe.tracking = None;
+                self.edge_swipe_overview(&seat);
             }
-            drop(shell);
-            self.backend.vibrate(TICK);
-            self.backend.schedule_render(&output);
-            return;
+            Follows::App { .. } => {
+                let mut shell = self.common.shell.write();
+                if paused && !shell.motion.is_attached() {
+                    if shell.motion.is_alone() {
+                        let (older, newer) = shell.quick_switch_neighbours(&output, &seat);
+                        let pages = [(-1, older), (1, newer)]
+                            .into_iter()
+                            .filter_map(|(side, window)| page(&shell, &window?, &output, side))
+                            .collect();
+                        shell.motion.set_beside(pages);
+                    }
+                    self.backend.vibrate(TICK);
+                }
+                if paused != shell.motion.is_attached() {
+                    shell.motion.attach(paused);
+                    drop(shell);
+                    self.backend.schedule_render(&output);
+                }
+            }
+            _ => {}
         }
-        swipe.tracking = None;
-        self.edge_swipe_overview(&seat);
     }
 
     fn edge_swipe_overview(&mut self, seat: &Seat<State>) {
@@ -849,90 +790,6 @@ impl State {
             .bottom_hold
             .clone();
         self.run_edge_swipe_action(action, seat, InputTime::now());
-    }
-
-    /// The application is up there long enough: letting go closes it now.
-    fn edge_swipe_arm_close(&mut self) {
-        let Some(swipe) = self.common.edge_swipe.as_mut() else {
-            return;
-        };
-        swipe.hold_timer = None;
-        let Some(tracking) = swipe
-            .tracking
-            .as_mut()
-            .filter(|tracking| tracking.close == Close::Soon)
-        else {
-            return;
-        };
-        tracking.close = Close::Armed;
-        self.common.shell.write().motion.arm_close(true);
-        self.backend.vibrate(VIBRATION);
-        self.backend.schedule_render(&swipe.output);
-    }
-
-    /// Ask the application on screen to close. It is out of sight until it does, and comes back if
-    /// it does not, or if it asks the user something first.
-    fn edge_swipe_close(&mut self, seat: &Seat<State>, output: &Output, velocity: f64) {
-        let mut shell = self.common.shell.write();
-        let focused = |shell: &Shell, output: &Output, seat: &Seat<State>| {
-            let workspace = shell.active_space(output)?;
-            workspace.focus_stack.get(seat).last().cloned()
-        };
-        let window = shell
-            .active_space(output)
-            .and_then(|workspace| shell.app_on(workspace, seat));
-        let Some(window) = window else {
-            shell.motion.release_app(false, velocity);
-            return;
-        };
-        let before = focused(&shell, output, seat);
-        window.close();
-        shell.motion.close_app(velocity);
-        drop(shell);
-
-        let start = Instant::now();
-        let (seat, output) = (seat.clone(), output.clone());
-        let _ = self.common.event_loop_handle.insert_source(
-            Timer::from_duration(CLOSE_POLL),
-            move |_, _, state| {
-                let mut shell = state.common.shell.write();
-                if !shell.motion.closes_app(&output) {
-                    // Another gesture has taken over.
-                    return TimeoutAction::Drop;
-                }
-                if !shell.has_window(&window) {
-                    drop(shell);
-                    state.edge_swipe_app_closed(&seat, &output);
-                    return TimeoutAction::Drop;
-                }
-                let asks = focused(&shell, &output, &seat) != before;
-                if asks || start.elapsed() > CLOSE_TIMEOUT {
-                    shell.motion.release_app(false, 0.0);
-                    drop(shell);
-                    state.backend.schedule_render(&output);
-                    return TimeoutAction::Drop;
-                }
-                TimeoutAction::ToDuration(CLOSE_POLL)
-            },
-        );
-    }
-
-    /// The application that was sent away has closed: go home.
-    fn edge_swipe_app_closed(&mut self, seat: &Seat<State>, output: &Output) {
-        let _ = self.common.event_loop_handle.insert_source(
-            Timer::from_duration(CLIENT_TIMEOUT),
-            |_, _, state| {
-                state.common.shell.write().motion.restore_app();
-                TimeoutAction::Drop
-            },
-        );
-        let action = self.edge_swipe_action(Edge::Bottom, output);
-        if action == EdgeSwipeAction::Home {
-            self.go_home(seat, output, 0.0);
-        } else {
-            self.run_edge_swipe_action(action, seat, InputTime::now());
-        }
-        self.backend.schedule_render(output);
     }
 
     fn edge_swipe_app_leaves(&mut self, velocity: f64) {
@@ -959,66 +816,91 @@ impl State {
         }
         let now = Instant::now();
         let velocity = tracking.velocity(now);
-        let through = !cancelled && tracking.goes_through(now);
         let (edge, seat, output) = (swipe.edge, swipe.seat.clone(), swipe.output.clone());
-        if matches!(tracking.follows, Follows::Pages { .. }) {
-            self.edge_swipe_settle(tracking, cancelled, &seat, &output, now);
-            self.backend.schedule_render(&output);
-            return;
-        }
-
         if tracking.follows == Follows::Back {
             self.common.shell.write().motion.release_back();
             if !cancelled && tracking.goes_back(now) {
-                let action = edge
-                    .action(&self.common.config.cosmic_conf.touch_edge_swipes)
-                    .clone();
+                let action = self.edge_swipe_action(edge, &output);
                 self.run_edge_swipe_action(action, &seat, time);
             }
             self.backend.schedule_render(&output);
             return;
         }
-        if tracking.close == Close::Armed {
-            let mut shell = self.common.shell.write();
-            shell.motion.arm_close(false);
-            if cancelled || velocity < THROW_BACK {
-                shell.motion.release_app(false, velocity);
-            } else {
-                drop(shell);
-                self.edge_swipe_close(&seat, &output, velocity);
+        if tracking.follows == Follows::Sheet {
+            let through = !cancelled && tracking.goes_through(now);
+            // The action has already run, a second time closes what it has opened.
+            let run = self.common.shell.write().motion.end_pull(through, velocity) && !through;
+            if run {
+                let action = self.edge_swipe_action(edge, &output);
+                self.run_edge_swipe_action(action, &seat, time);
             }
             self.backend.schedule_render(&output);
             return;
         }
 
-        if tracking.rested && !cancelled && velocity.abs() < THROW_ON {
-            self.edge_swipe_app_leaves(velocity);
-            self.edge_swipe_overview(&seat);
+        let Some(up) = swipe.up.take() else {
+            return;
+        };
+        let size = output.geometry().size.to_f64();
+        // How far the application on screen is beside its place, only by this finger
+        let (aside, left, right) = match tracking.follows {
+            Follows::Pages {
+                offset,
+                left,
+                right,
+                ..
+            } => ((tracking.distance() - offset) * size.w, left, right),
+            Follows::App { .. } => {
+                let shell = self.common.shell.read();
+                let (older, newer) = shell.quick_switch_neighbours(&output, &seat);
+                let aside = swipe.last.x - swipe.start.x;
+                (aside, older.is_some(), newer.is_some())
+            }
+            _ => (0.0, false, false),
+        };
+        let target = match cancelled {
+            true => Target::Stay,
+            false => up.target(time, aside, size.w, left, right),
+        };
+        // Per second
+        let (sideways, upwards) = up.release_speed(time);
+        let (sideways, upwards) = (sideways * 1000.0, upwards * 1000.0);
+        info!(target: "motion", ?target, sideways, upwards, height = up.height(), "Swipe up");
+
+        let side = match target {
+            Target::Beside(side) => Some(side),
+            _ if matches!(tracking.follows, Follows::Pages { .. }) => Some(0),
+            _ => None,
+        };
+        if let Some(side) = side {
+            if let Follows::App { start } = tracking.follows
+                && tablet::motion()
+            {
+                let offset = (swipe.last.x - start) / size.w;
+                self.common.shell.write().motion.slide(&output, offset);
+            }
+            self.edge_swipe_settle(side, sideways / size.w, &seat, &output);
             self.backend.schedule_render(&output);
             return;
         }
 
-        let action = self.edge_swipe_action(edge, &output);
-        let run = if edge == Edge::Top {
-            let mut shell = self.common.shell.write();
-            // The action has already run, a second time closes what it has opened.
-            shell.motion.end_pull(through, velocity) && !through
-        } else if through && action == EdgeSwipeAction::Home {
-            self.go_home(&seat, &output, velocity);
-            false
-        } else if through {
-            self.edge_swipe_app_leaves(velocity);
-            true
-        } else {
-            self.common
-                .shell
-                .write()
-                .motion
-                .release_app(false, velocity);
-            false
-        };
-        if run {
-            self.run_edge_swipe_action(action, &seat, time);
+        let velocity = upwards / size.h;
+        match target {
+            Target::Recents => {
+                self.edge_swipe_app_leaves(velocity);
+                self.edge_swipe_overview(&seat);
+            }
+            Target::Home => match self.edge_swipe_action(edge, &output) {
+                EdgeSwipeAction::Home => self.go_home(&seat, &output, (sideways, upwards)),
+                action => {
+                    self.edge_swipe_app_leaves(velocity);
+                    self.run_edge_swipe_action(action, &seat, time);
+                }
+            },
+            _ => {
+                let mut shell = self.common.shell.write();
+                shell.motion.release_app(false, velocity);
+            }
         }
         self.backend.schedule_render(&output);
     }
@@ -1087,8 +969,8 @@ impl State {
     }
 
     /// Show the home screen. If it is there already, show all applications on it. The windows leave
-    /// with `velocity`, in output heights per second.
-    fn go_home(&mut self, seat: &Seat<State>, output: &Output, velocity: f64) {
+    /// with `velocity`, to the right and upwards in logical pixels per second.
+    fn go_home(&mut self, seat: &Seat<State>, output: &Output, velocity: (f64, f64)) {
         let covers = [
             (Style::Grow, EdgeSwipeAction::AppLibrary),
             (Style::Shrink, EdgeSwipeAction::WorkspaceOverview),
@@ -1100,7 +982,7 @@ impl State {
             .map(|(_, action)| action);
         let is_there = shell.shows_home(output, seat);
         drop(shell);
-        if is_there && covered.is_none() && !self.common.shell.read().motion.closes_app(output) {
+        if is_there && covered.is_none() {
             let action = EdgeSwipeAction::Spawn(home::SHOW_APPS.into());
             self.run_edge_swipe_action(action, seat, InputTime::now());
             return;
@@ -1137,7 +1019,7 @@ impl State {
             EdgeSwipeAction::PreviousWorkspace => Action::PreviousWorkspace,
             EdgeSwipeAction::CloseWindow => Action::Close,
             EdgeSwipeAction::Home => {
-                self.go_home(seat, &seat.active_output(), 0.0);
+                self.go_home(seat, &seat.active_output(), (0.0, 0.0));
                 return;
             }
             EdgeSwipeAction::Back => {
@@ -1202,7 +1084,7 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let track = |samples: &[(u64, f64)]| {
-            let mut tracking = Tracking::new(Follows::App);
+            let mut tracking = Tracking::new(Follows::Sheet);
             for (ms, distance) in samples {
                 tracking.add(at(*ms), *distance);
             }
@@ -1218,25 +1100,6 @@ mod tests {
         assert!(!track(&[(0, 0.4), (16, 0.35), (32, 0.25), (48, 0.15)]).goes_through(at(50)));
         // A single sample has no speed
         assert_eq!(track(&[(0, 0.4)]).velocity(at(0)), 0.0);
-    }
-
-    #[test]
-    fn closing_needs_distance_and_time() {
-        let mut close = Close::No;
-        for (distance, expected) in [
-            (0.5, Close::No),
-            (0.69, Close::No),
-            (0.71, Close::Soon),
-            (0.65, Close::Soon),
-            (0.6, Close::No),
-            (0.65, Close::No),
-            (0.75, Close::Soon),
-        ] {
-            close = close.moved(distance);
-            assert_eq!(close, expected, "{distance}");
-        }
-        assert_eq!(Close::Armed.moved(0.65), Close::Armed);
-        assert_eq!(Close::Armed.moved(0.6), Close::No);
     }
 
     #[test]
@@ -1256,33 +1119,6 @@ mod tests {
         assert!(goes_back(&[(0, 0.4), (16, 0.6)], 20));
         // Taken back
         assert!(!goes_back(&[(0, 1.6), (50, 1.2)], 55));
-    }
-
-    #[test]
-    fn slides_settle_on_a_neighbour() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let settle = |left, right, samples: &[(u64, f64)], end| {
-            let mut tracking = Tracking::new(Follows::Pages {
-                start: 0.0,
-                offset: 0.0,
-                left,
-                right,
-            });
-            for (ms, offset) in samples {
-                tracking.add(at(*ms), *offset);
-            }
-            tracking.page(at(end))
-        };
-        let flick = [(0, 0.0), (16, 0.03), (32, 0.06)];
-        assert_eq!(settle(true, true, &flick, 40), -1);
-        assert_eq!(settle(false, true, &flick, 40), 0);
-        assert_eq!(settle(true, true, &flick.map(|(t, x)| (t, -x)), 40), 1);
-        // Slowly and not far
-        assert_eq!(settle(true, true, &[(0, 0.0), (500, 0.1)], 900), 0);
-        // Far, but thrown back
-        assert_eq!(settle(true, true, &[(0, 0.5), (50, 0.3)], 55), 0);
-        assert_eq!(settle(true, true, &[(0, 0.0), (500, 0.4)], 900), -1);
     }
 
     #[test]

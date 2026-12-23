@@ -4,15 +4,13 @@
 
 use crate::{
     backend::render::element::AsGlowRenderer,
-    fl,
     utils::iced::{IcedElement, IcedRenderElement, Program},
 };
 use calloop::LoopHandle;
 use cosmic::{
-    Apply,
-    iced::core::{Alignment, Background, Border, Color},
+    iced::core::{Background, Border, Color},
     theme,
-    widget::{container, icon, icon::from_svg_bytes, row, space, text},
+    widget::{container, icon, icon::from_svg_bytes},
 };
 use smithay::{
     backend::renderer::ImportMem,
@@ -21,9 +19,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size},
 };
 
-/// Not from the icon theme: it must be there, since the label must not rely on its colour.
-const CROSS: &[u8] = include_bytes!("../../../resources/icons/close-symbolic.svg");
-
+/// Not from the icon theme: it must be there.
 const CHEVRON: &[u8] = include_bytes!("../../../resources/icons/back-symbolic.svg");
 
 /// A small element that takes no input and can be drawn anywhere on the output
@@ -31,18 +27,6 @@ const CHEVRON: &[u8] = include_bytes!("../../../resources/icons/back-symbolic.sv
 pub struct Floating<P: Program + Send + 'static> {
     size: Size<i32, Logical>,
     elem: IcedElement<P>,
-}
-
-pub type CloseLabel = Floating<CloseLabelInternal>;
-
-impl CloseLabel {
-    pub fn new(
-        output: &Output,
-        evlh: LoopHandle<'static, crate::state::State>,
-        theme: cosmic::Theme,
-    ) -> CloseLabel {
-        Floating::from_program(CloseLabelInternal, output, evlh, theme)
-    }
 }
 
 /// Appears at the edge while the user swipes to go back.
@@ -129,40 +113,6 @@ impl<P: Program + Send + 'static> Floating<P> {
             push,
             None,
         );
-    }
-}
-
-#[derive(Debug)]
-pub struct CloseLabelInternal;
-
-impl Program for CloseLabelInternal {
-    type Message = ();
-
-    fn view(&self) -> cosmic::Element<'_, Self::Message> {
-        row([
-            icon(from_svg_bytes(CROSS).symbolic(true)).size(20).into(),
-            space().width(8).into(),
-            text::title4(fl!("release-to-close")).into(),
-        ])
-        .align_y(Alignment::Center)
-        .apply(container)
-        .padding([10, 20])
-        .class(theme::Container::custom(|theme| {
-            let destructive = &theme.cosmic().destructive;
-            container::Style {
-                snap: true,
-                icon_color: Some(Color::from(destructive.on)),
-                text_color: Some(Color::from(destructive.on)),
-                background: Some(Background::Color(destructive.base.into())),
-                border: Border {
-                    radius: theme.cosmic().radius_xl().into(),
-                    width: 0.0,
-                    color: Color::TRANSPARENT,
-                },
-                shadow: Default::default(),
-            }
-        }))
-        .into()
     }
 }
 

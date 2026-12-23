@@ -10,10 +10,7 @@ use crate::{
         animations::spring::{Spring, SpringParams},
         element::AsGlowRenderer,
     },
-    shell::{
-        element::gesture::{BackArrow, CloseLabel},
-        home, tablet,
-    },
+    shell::{element::gesture::BackArrow, home, tablet},
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::protocols::workspace::WorkspaceHandle,
 };
@@ -432,16 +429,11 @@ struct AppMotion {
     aside: (f64, Option<Glide>),
     /// Where it was when the finger took it out of another motion, and how far it has caught up
     caught: Option<(Placement, Glide)>,
-    /// Whether letting go closes it: 1 when it does
-    armed: Glide,
-    /// Made when the application gets near the place where it is closed
-    label: Option<CloseLabel>,
-    /// Its last frame, once its window is gone
-    picture: Option<Page>,
-    /// The home screen is next, nothing has to cover the picture
-    goes_home: bool,
-    /// The application used before, which shows up beside it when the finger rests
-    beside: Option<(Page, Glide)>,
+    /// The applications beside it
+    beside: Vec<Page>,
+    /// They show up when the finger pauses, to tell that letting go opens the overview: 1 when
+    /// they are there
+    attached: Glide,
 }
 
 /// All values are the distance from the bottom edge, as a part of the output height.
@@ -451,11 +443,9 @@ enum AppPhase {
     /// Waits, out of the way, until the application library or the overview covers it
     Leaving(Glide),
     Returning(Glide),
-    /// Flies off the output, and waits there for the client to close it. The first value is the
-    /// distance, the second one goes from 0 to 1.
-    Closing(f64, Glide),
-    /// Gives way to the home screen, from where the finger has left it
-    GoingHome(Placement, Glide),
+    /// Gives way to the home screen, from where the finger has left it. The last two are the
+    /// offset, which goes on at the speed of the finger.
+    GoingHome(Placement, Glide, Glide, Glide),
     /// Comes back from the home screen, from the place that was touched
     Coming(Placement, Glide),
 }
@@ -472,11 +462,8 @@ impl AppMotion {
             phase,
             aside: (0.0, None),
             caught: None,
-            armed: Glide::new(0.0, 0.0, 0.0, Instant::now()),
-            label: None,
-            picture: None,
-            goes_home: false,
-            beside: None,
+            beside: Vec::new(),
+            attached: Glide::new(0.0, 0.0, 0.0, Instant::now()),
         }
     }
 
@@ -484,7 +471,6 @@ impl AppMotion {
         match self.phase {
             AppPhase::Following(value) => value,
             AppPhase::Leaving(glide) | AppPhase::Returning(glide) => glide.value(now),
-            AppPhase::Closing(distance, _) => distance,
             AppPhase::GoingHome(..) => 0.45,
             AppPhase::Coming(..) => 0.0,
         }
@@ -494,14 +480,16 @@ impl AppMotion {
         let size = self.output.geometry().size.as_logical();
         let mut placement = app_placement(size, self.value(now));
         match self.phase {
-            AppPhase::GoingHome(from, glide) => {
+            AppPhase::GoingHome(from, glide, x, y) => {
                 let away = Placement {
-                    offset: Point::new(0.0, -0.08 * size.h as f64),
                     scale: HOME_SCALE,
                     alpha: 0.0,
                     ..placement
                 };
-                return from.towards(&away, glide.value(now));
+                return Placement {
+                    offset: Point::new(x.value(now), y.value(now)),
+                    ..from.towards(&away, glide.value(now))
+                };
             }
             AppPhase::Coming(from, glide) => {
                 let progress = glide.value(now);
@@ -513,12 +501,9 @@ impl AppMotion {
             }
             _ => {}
         }
-        placement.scale *= 1.0 - ARMED_SHRINK * self.armed.value(now);
+        placement.scale *= 1.0 - PAUSE_SHRINK * self.attached.value(now);
         let (aside, back) = self.aside;
         placement.offset.x += back.map_or(aside, |glide| glide.value(now));
-        if let AppPhase::Closing(_, glide) = self.phase {
-            placement.offset.y -= glide.value(now) * size.h as f64;
-        }
         match &self.caught {
             Some((from, glide)) if !glide.done(now) => from.towards(&placement, glide.value(now)),
             _ => placement,
@@ -529,42 +514,30 @@ impl AppMotion {
     fn glides(&self, now: Instant) -> bool {
         let phase = match self.phase {
             AppPhase::Following(_) => false,
-            AppPhase::Leaving(glide)
-            | AppPhase::Returning(glide)
-            | AppPhase::Closing(_, glide)
-            | AppPhase::GoingHome(_, glide)
-            | AppPhase::Coming(_, glide) => !glide.done(now),
+            AppPhase::Leaving(glide) | AppPhase::Returning(glide) | AppPhase::Coming(_, glide) => {
+                !glide.done(now)
+            }
+            AppPhase::GoingHome(_, glide, x, y) => !(glide.done(now) && x.done(now) && y.done(now)),
         };
         let runs = |glide: Option<Glide>| glide.is_some_and(|glide| !glide.done(now));
         phase
-            || !self.armed.done(now)
+            || !self.attached.done(now)
             || runs(self.aside.1)
             || runs(self.caught.map(|(_, glide)| glide))
-            || runs(self.beside.as_ref().map(|(_, glide)| *glide))
     }
 }
 
-/// How much smaller the application gets when letting go closes it
-const ARMED_SHRINK: f64 = 0.14;
-/// Space above the application when it is dragged up all the way, as a part of the output height.
-/// The label is there.
-const TOP_SPACE: f64 = 0.13;
+/// How much smaller the application gets when the finger pauses
+const PAUSE_SHRINK: f64 = 0.05;
 
 /// Where an application is drawn while the finger is at `distance` (part of the output height)
-/// from the bottom edge: it gets smaller, its lower edge stays below the finger until it has
-/// reached the top, and all of it stays on the output.
+/// from the bottom edge: it gets smaller, and its lower edge stays with the finger.
 fn app_placement(output_size: Size<i32, Logical>, distance: f64) -> Placement {
     let (w, h) = (output_size.w as f64, output_size.h as f64);
     let distance = distance.clamp(0.0, 0.9);
     let scale = 1.0 - 1.1 * distance.min(0.5) - 0.35 * (distance - 0.5).max(0.0);
     let centered = (1.0 - scale) / 2.0;
-    let below_finger = 1.0 - scale - distance;
-    // From half way up it has almost reached the top and stops following.
-    let top = if distance <= 0.5 {
-        below_finger
-    } else {
-        0.05 + (TOP_SPACE - 0.05) * ((distance - 0.5) / 0.2).min(1.0)
-    };
+    let top = 1.0 - scale - distance;
     Placement {
         offset: Point::new(0.0, h * (top - centered)),
         center: Point::new(w / 2.0, h / 2.0),
@@ -608,6 +581,9 @@ struct Slide {
     output: Output,
     pages: Vec<Page>,
     phase: SlidePhase,
+    /// Where the application was when it was taken out of another motion, and how far it has
+    /// caught up
+    caught: Option<(Placement, Glide)>,
 }
 
 /// The value is how far the application on screen is to the right of its place, in pages.
@@ -636,6 +612,28 @@ impl Slide {
             SlidePhase::Settling(glide) => glide.value(now),
         }
     }
+
+    /// Where the application on screen is
+    fn placement(&self, now: Instant) -> Placement {
+        let size = self.output.geometry().size.as_logical();
+        let placement = page_placement(size, self.value(now));
+        match &self.caught {
+            Some((from, glide)) if !glide.done(now) => from.towards(&placement, glide.value(now)),
+            _ => placement,
+        }
+    }
+
+    fn glides(&self, now: Instant) -> bool {
+        self.caught.is_some_and(|(_, glide)| !glide.done(now))
+            || matches!(self.phase, SlidePhase::Settling(glide) if !glide.done(now))
+    }
+}
+
+/// The placement of an application `side` pages beside the one at `placement`
+fn beside(placement: &Placement, side: i32, width: f64) -> Placement {
+    let mut placement = *placement;
+    placement.offset.x += side as f64 * (width + PAGE_GAP) * placement.scale;
+    placement
 }
 
 /// Space between two applications while they move, in logical pixels.
@@ -650,7 +648,7 @@ fn page_placement(output_size: Size<i32, Logical>, offset: f64) -> Placement {
     let away = (offset.abs().min((1.0 - offset.abs()).abs()) / 0.2).min(1.0);
     let scale = 1.0 - PAGE_SHRINK * away * away * (3.0 - 2.0 * away);
     Placement {
-        offset: Point::new(offset * (w * scale + PAGE_GAP), 0.0),
+        offset: Point::new(offset * (w + PAGE_GAP) * scale, 0.0),
         center: Point::new(w / 2.0, h / 2.0),
         scale,
         alpha: 1.0,
@@ -744,10 +742,7 @@ impl Motion {
             || self.back.as_ref().is_some_and(|back| {
                 !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
             })
-            || self.slide.as_ref().is_some_and(|slide| match slide.phase {
-                SlidePhase::Following(_) => false,
-                SlidePhase::Settling(glide) => !glide.done(now),
-            })
+            || self.slide.as_ref().is_some_and(|slide| slide.glides(now))
     }
 
     /// Forget what has arrived. Returns `true` if a surface with an exclusive zone has arrived and
@@ -775,20 +770,19 @@ impl Motion {
         if let Some(app) = &self.app {
             let done = match app.phase {
                 AppPhase::Following(_) => false,
-                AppPhase::Closing(_, glide) if app.goes_home => glide.done(now),
-                AppPhase::Leaving(_) | AppPhase::Closing(..) => self.is_covered(&app.output),
-                AppPhase::Returning(glide)
-                | AppPhase::GoingHome(_, glide)
-                | AppPhase::Coming(_, glide) => glide.done(now),
+                AppPhase::Leaving(_) => self.is_covered(&app.output),
+                AppPhase::Returning(_) | AppPhase::GoingHome(..) | AppPhase::Coming(..) => {
+                    !app.glides(now)
+                }
             };
             if done {
                 self.app = None;
                 arrived = true;
             }
         }
-        if self.slide.as_ref().is_some_and(
-            |slide| matches!(slide.phase, SlidePhase::Settling(glide) if glide.done(now)),
-        ) {
+        if self.slide.as_ref().is_some_and(|slide| {
+            matches!(slide.phase, SlidePhase::Settling(_)) && !slide.glides(now)
+        }) {
             self.slide = None;
             arrived = true;
         }
@@ -1042,47 +1036,71 @@ impl Motion {
     /// The finger that moves the application is `distance` above the bottom edge, as a part of the
     /// output height, and `aside` to the right of where it started.
     pub fn move_app(&mut self, output: &Output, distance: f64, aside: f64) {
-        self.slide = None;
-        // Close to its place it would only wobble.
-        let aside = aside * (distance / 0.15).min(1.0);
         let now = Instant::now();
         let app = self.app.take().filter(|app| app.output == *output);
+        let slide = self.slide.take().filter(|slide| slide.output == *output);
         let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
-        if !matches!(app.phase, AppPhase::Following(_)) {
-            app.caught = Some((app.placement(now), Glide::new(0.0, 1.0, 0.0, now)));
+        let caught = Glide::new(0.0, 1.0, 0.0, now);
+        if let Some(slide) = slide {
+            app.caught = Some((slide.placement(now), caught));
+            app.beside = slide.pages;
+            // They leave to the sides unless the finger pauses.
+            app.attached = Glide::new(1.0, 0.0, 0.0, now);
+        } else if !matches!(app.phase, AppPhase::Following(_)) {
+            app.caught = Some((app.placement(now), caught));
         }
         app.phase = AppPhase::Following(distance);
         app.aside = (aside, None);
-        app.picture = None;
         self.app = Some(app);
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// The finger rests: show another application beside the one on screen.
-    pub fn show_beside(&mut self, page: Page) {
-        if let Some(app) = self.app.as_mut().filter(|app| app.beside.is_none()) {
-            app.beside = Some((page, Glide::new(0.0, 1.0, 0.0, Instant::now())));
+    /// Whether [`Motion::attach`] still needs the applications beside the one on screen.
+    pub fn is_alone(&self) -> bool {
+        self.app.as_ref().is_some_and(|app| app.beside.is_empty())
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.app
+            .as_ref()
+            .is_some_and(|app| app.attached.target() > 0.0)
+    }
+
+    pub fn set_beside(&mut self, pages: Vec<Page>) {
+        if let Some(app) = self.app.as_mut() {
+            app.beside = pages;
+        }
+    }
+
+    /// The finger pauses or goes on: show the applications beside the one on screen or not.
+    pub fn attach(&mut self, attached: bool) {
+        let target = if attached { 1.0 } else { 0.0 };
+        let now = Instant::now();
+        if let Some(app) = self.app.as_mut().filter(|a| a.attached.target() != target) {
+            let (from, velocity) = (app.attached.value(now), app.attached.velocity(now));
+            app.attached = Glide::new(from, target, velocity, now);
         }
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// The windows give way to the home screen. `velocity` is in output heights per second.
-    pub fn send_app_home(&mut self, output: &Output, velocity: f64) {
+    /// The windows give way to the home screen. `velocity` is that of the finger, to the right and
+    /// upwards, in logical pixels per second.
+    pub fn send_app_home(&mut self, output: &Output, velocity: (f64, f64)) {
         let now = Instant::now();
         let app = self.app.take().filter(|app| app.output == *output);
         let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
-        app.phase = match app.phase {
-            // It is already gone, or its last frame flies off.
-            AppPhase::GoingHome(..) => app.phase,
-            AppPhase::Closing(distance, glide) if app.picture.is_some() => {
-                app.goes_home = true;
-                AppPhase::Closing(distance, glide)
-            }
-            _ => {
-                let glide = Glide::new(0.0, 1.0, velocity.clamp(0.0, 4.0), now);
-                AppPhase::GoingHome(app.placement(now), glide)
-            }
-        };
+        if !matches!(app.phase, AppPhase::GoingHome(..)) {
+            let from = app.placement(now);
+            let height = output.geometry().size.h as f64;
+            // Faster than this it would be gone before anybody sees where to.
+            let limit = |speed: f64| speed.clamp(-3000.0, 3000.0);
+            app.phase = AppPhase::GoingHome(
+                from,
+                Glide::new(0.0, 1.0, 0.0, now),
+                Glide::new(from.offset.x, 0.0, limit(velocity.0), now),
+                Glide::new(from.offset.y, -0.08 * height, -limit(velocity.1), now),
+            );
+        }
         app.caught = None;
         self.app = Some(app);
         self.dirty.store(true, Ordering::SeqCst);
@@ -1119,78 +1137,20 @@ impl Motion {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// Get ready to show that letting go closes the application.
-    pub fn prepare_close(&mut self, label: impl FnOnce(&Output) -> CloseLabel) {
-        if let Some(app) = self.app.as_mut().filter(|app| app.label.is_none()) {
-            app.label = Some(label(&app.output));
-        }
-    }
-
-    /// Show whether letting go closes the application.
-    pub fn arm_close(&mut self, armed: bool) {
-        let now = Instant::now();
-        if let Some(app) = self.app.as_mut() {
-            let (from, velocity) = (app.armed.value(now), app.armed.velocity(now));
-            app.armed = Glide::new(from, if armed { 1.0 } else { 0.0 }, velocity, now);
-        }
-        self.dirty.store(true, Ordering::SeqCst);
-    }
-
-    /// Let go of the application, which was asked to close.
-    pub fn close_app(&mut self, velocity: f64) {
-        let now = Instant::now();
-        if let Some(app) = self.app.as_mut() {
-            let glide = Glide::new(0.0, 1.0, velocity.max(0.0), now);
-            app.phase = AppPhase::Closing(app.value(now), glide);
-        }
-        self.arm_close(false);
-    }
-
-    /// Whether the application on screen was sent away to be closed.
-    pub fn closes_app(&self, output: &Output) -> bool {
-        self.app
-            .as_ref()
-            .is_some_and(|app| app.output == *output && matches!(app.phase, AppPhase::Closing(..)))
-    }
-
-    /// The label that says that letting go closes the application, its center and its alpha.
-    pub fn close_label(
-        &self,
-        output: &Output,
-        now: Instant,
-    ) -> Option<(&CloseLabel, Point<f64, Logical>, f32)> {
-        let app = self.app.as_ref().filter(|app| app.output == *output)?;
-        let armed = app.armed.value(now).clamp(0.0, 1.0);
-        let size = output.geometry().size.as_logical();
-        let center = Point::new(
-            size.w as f64 / 2.0,
-            // It comes up from the application
-            size.h as f64 * TOP_SPACE / 2.0 + 16.0 * (1.0 - armed),
-        );
-        (armed > 0.0).then_some((app.label.as_ref()?, center, armed as f32))
-    }
-
     /// Let go of the application: it gets out of the way of what opens next, or returns.
     pub fn release_app(&mut self, leave: bool, velocity: f64) {
         let now = Instant::now();
         if let Some(app) = self.app.as_mut() {
             let from = app.value(now);
-            app.picture = None;
             app.aside.1 = Some(Glide::new(app.aside.0, 0.0, 0.0, now));
-            if !leave && let Some((_, glide)) = app.beside.as_mut() {
-                *glide = Glide::new(glide.value(now), 0.0, 0.0, now);
-            }
-            app.phase = if let AppPhase::Closing(_, glide) = app.phase
-                && !leave
-            {
-                // From above the output it slides back in from there.
-                let from = if glide.value(now) > 0.5 { 0.9 } else { from };
-                AppPhase::Returning(Glide::new(from, 0.0, velocity, now))
-            } else if leave {
+            app.phase = if leave {
                 AppPhase::Leaving(Glide::new(from, from.max(0.45), velocity, now))
             } else {
                 AppPhase::Returning(Glide::new(from, 0.0, velocity, now))
             };
+        }
+        if !leave {
+            self.attach(false);
         }
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -1198,7 +1158,7 @@ impl Motion {
     /// Bring the application back if nothing has opened after it was moved away.
     pub fn restore_app(&mut self) {
         if let Some(app) = &self.app
-            && matches!(app.phase, AppPhase::Leaving(_) | AppPhase::Closing(..))
+            && matches!(app.phase, AppPhase::Leaving(_))
             && self.can_move_app(&app.output)
         {
             self.release_app(false, 0.0);
@@ -1211,11 +1171,13 @@ impl Motion {
         match self.slide.as_mut().filter(|slide| slide.output == *output) {
             Some(slide) => slide.phase = SlidePhase::Following(offset),
             None => {
-                self.app = None;
+                let now = Instant::now();
+                let app = self.app.take().filter(|app| app.output == *output);
                 self.slide = Some(Slide {
                     output: output.clone(),
                     pages: Vec::new(),
                     phase: SlidePhase::Following(offset),
+                    caught: app.map(|app| (app.placement(now), Glide::new(0.0, 1.0, 0.0, now))),
                 });
             }
         }
@@ -1245,6 +1207,10 @@ impl Motion {
             let mut from = slide.value(now);
             if let Some(page) = left {
                 from -= page.side as f64;
+                if let Some((from, _)) = slide.caught.as_mut() {
+                    let width = slide.output.geometry().size.w as f64;
+                    *from = beside(from, -page.side, width);
+                }
                 slide.pages = vec![page];
             }
             slide.phase = SlidePhase::Settling(Glide::new(from, 0.0, velocity, now));
@@ -1258,56 +1224,45 @@ impl Motion {
         output: &Output,
         now: Instant,
     ) -> impl Iterator<Item = (&Page, Placement)> + '_ {
-        let size = output.geometry().size.as_logical();
-        let closed = self
+        let width = output.geometry().size.w as f64;
+        let app = self
             .app
             .as_ref()
             .filter(|app| app.output == *output)
-            .and_then(|app| Some((app.picture.as_ref()?, app.placement(now))));
-        let beside = self
-            .app
-            .as_ref()
-            .filter(|app| app.output == *output)
-            .and_then(|app| {
-                let (page, glide) = app.beside.as_ref()?;
-                let mut placement = app.placement(now);
-                // It comes in from outside.
-                let away = (1.0 - glide.value(now)) * 0.3 * size.w as f64;
-                placement.offset.x += page.side as f64
-                    * (size.w as f64 * placement.scale + PAGE_GAP * placement.scale + away);
-                Some((page, placement))
+            .into_iter()
+            .flat_map(move |app| {
+                let placement = app.placement(now);
+                // They come in from outside.
+                let away = (1.0 - app.attached.value(now)) * 0.3 * width;
+                let is_seen = app.attached.target() > 0.0 || !app.attached.done(now);
+                app.beside.iter().filter(move |_| is_seen).map(move |page| {
+                    let mut placement = beside(&placement, page.side, width);
+                    placement.offset.x += page.side as f64 * away;
+                    (page, placement)
+                })
             });
         self.slide
             .as_ref()
             .filter(|slide| slide.output == *output)
             .into_iter()
             .flat_map(move |slide| {
-                let offset = slide.value(now);
-                slide.pages.iter().map(move |page| {
-                    // All of them have the same size, so the one on screen decides about it.
-                    let mut placement = page_placement(size, offset);
-                    placement.offset.x +=
-                        page.side as f64 * (size.w as f64 * placement.scale + PAGE_GAP);
-                    (page, placement)
-                })
+                // All of them have the same size, so the one on screen decides about it.
+                let placement = slide.placement(now);
+                slide
+                    .pages
+                    .iter()
+                    .map(move |page| (page, beside(&placement, page.side, width)))
             })
-            .chain(closed)
-            .chain(beside)
+            .chain(app)
     }
 
     /// Where to draw the windows on `output` while a finger moves them.
     pub fn app_placement(&self, output: &Output, now: Instant) -> Option<Placement> {
         if let Some(slide) = self.slide.as_ref().filter(|slide| slide.output == *output) {
-            let size = output.geometry().size.as_logical();
-            return Some(page_placement(size, slide.value(now)));
+            return Some(slide.placement(now));
         }
         let app = self.app.as_ref().filter(|app| app.output == *output)?;
-        let mut placement = app.placement(now);
-        if app.picture.is_some() {
-            // The other windows of the workspace wait out of sight for the home screen.
-            placement.offset.y -= output.geometry().size.h as f64;
-        }
-        Some(placement)
+        Some(app.placement(now))
     }
 
     /// Whether the windows are on screen although the home screen is next.
@@ -1371,18 +1326,6 @@ impl Motion {
         geometry: Rectangle<i32, Logical>,
         openness: f64,
     ) {
-        if self.closes_app(output) {
-            if let Some(app) = self.app.as_mut() {
-                // It may still be on its way off the output, and what is below it must not show.
-                app.picture = Some(Page {
-                    side: 0,
-                    snapshot: Snapshot::of_hidden(surface),
-                    location: location.to_f64(),
-                    fills_zone: false,
-                });
-            }
-            return;
-        }
         if let Some(snapshot) = Snapshot::take(surface) {
             self.closing.push(Closing {
                 snapshot,
@@ -1525,20 +1468,11 @@ mod tests {
                 ..Placement::REST
             }
         );
-        for distance in [0.1, 0.3, 0.5] {
+        for distance in [0.1, 0.3, 0.5, 0.8] {
             let app = app_placement(size, distance);
             let bottom = app.center.y + 400.0 * app.scale + app.offset.y;
             assert!((bottom - 800.0 * (1.0 - distance)).abs() < 1e-6);
-            assert!(app.center.y - 400.0 * app.scale + app.offset.y >= 0.0);
         }
-        // Higher up it makes room for the label, and does not jump on the way.
-        let top = |distance| {
-            let app = app_placement(size, distance);
-            app.center.y - 400.0 * app.scale + app.offset.y
-        };
-        assert!((top(0.5) - top(0.501)).abs() < 1.0);
-        assert!((top(0.7) - 800.0 * TOP_SPACE).abs() < 1e-6);
-        assert!((top(0.7) - top(0.95)).abs() < 1e-6);
     }
 
     #[test]
@@ -1554,7 +1488,7 @@ mod tests {
         // Letting go swaps the roles of the two pages, which must not show.
         for offset in [0.05, 0.3, 0.7, 0.95] {
             let page = page_placement(size, offset);
-            let left = page.offset.x - (1280.0 * page.scale + PAGE_GAP);
+            let left = beside(&page, -1, 1280.0).offset.x;
             let after = page_placement(size, offset - 1.0);
             assert!((left - after.offset.x).abs() < 1e-6);
             assert_eq!(page.scale, after.scale);
