@@ -122,6 +122,9 @@ const LOOKAHEAD: f64 = 0.15;
 enum Follows {
     /// A sheet from the top
     Sheet,
+    /// The sheet from the top on its way out. If its client has closed it already, this has how far
+    /// the finger has been up, as a part of the output height.
+    Closing { gone: Option<f64> },
     /// The application on screen, which gets out of the way. It is in its place with the finger
     /// at `start`.
     App { start: f64 },
@@ -188,6 +191,17 @@ impl Tracking {
     /// Whether the swipe goes through: where the finger would get in a moment decides.
     fn goes_through(&self, now: Instant) -> bool {
         self.distance() + LOOKAHEAD * self.velocity(now) > 0.12
+    }
+
+    /// Whether the sheet that the finger pushes out goes away. One whose client has closed it
+    /// comes back only if the finger has turned back.
+    fn closes(&self, gone: Option<f64>, now: Instant) -> bool {
+        let ahead = self.distance() + LOOKAHEAD * self.velocity(now);
+        match gone {
+            None => ahead > 0.12,
+            // The finger may tremble in a tap that closes it.
+            Some(farthest) => self.distance() > farthest - 0.03 || ahead > farthest - 0.06,
+        }
     }
 
     /// Whether letting go now goes back. Turning around takes it back.
@@ -418,6 +432,10 @@ impl State {
                     self.common.event_loop_handle.remove(token);
                 }
                 seat.set_active_output(&swipe.output.clone());
+                if !tracks && edge == Edge::Top && tablet::motion() {
+                    // The sheet is there already.
+                    return true;
+                }
                 if tracks {
                     let shell = self.common.shell.read();
                     let output = &swipe.output;
@@ -427,6 +445,9 @@ impl State {
                     swipe.tracking = Some(match edge {
                         Edge::Top => Tracking::new(Follows::Sheet),
                         Edge::Left | Edge::Right => Tracking::new(Follows::Back),
+                        _ if shell.motion.has_sheet(output) => {
+                            Tracking::new(Follows::Closing { gone: None })
+                        }
                         _ if goes_home && shell.shows_home(output, &seat) => {
                             Tracking::new(Follows::Home { with_client: false })
                         }
@@ -512,6 +533,7 @@ impl State {
         let shell = self.common.shell.read();
         match edge {
             Edge::Top => shell.motion.can_pull(output),
+            Edge::Bottom if shell.motion.has_sheet(output) => true,
             Edge::Bottom => {
                 matches!(
                     self.common.config.cosmic_conf.touch_edge_swipes.bottom,
@@ -534,6 +556,10 @@ impl State {
             self.common.event_loop_handle.remove(token);
         }
         let (seat, output) = (swipe.seat.clone(), swipe.output.clone());
+        if self.common.shell.read().motion.has_sheet(&output) {
+            // The applications are below it.
+            return;
+        }
         // Without the jitter, so that nothing jumps when it starts to move
         let start = swipe.start.x + JITTER.copysign(swipe.last.x - swipe.start.x);
         seat.set_active_output(&output);
@@ -620,6 +646,19 @@ impl State {
                 self.move_client_touch(&seat, slot, last, time);
             }
             self.edge_swipe_paused();
+            return;
+        }
+        if let Follows::Closing { gone } = tracking.follows {
+            let jitter = if gone.is_some() { 0.0 } else { JITTER };
+            let distance = (swipe.start.y - swipe.last.y - jitter) / output.size.h;
+            tracking.add(Instant::now(), distance);
+            tracking.follows = Follows::Closing {
+                gone: gone.map(|farthest| farthest.max(distance)),
+            };
+            let mut shell = self.common.shell.write();
+            shell.motion.push(&swipe.output, distance);
+            drop(shell);
+            self.backend.schedule_render(&swipe.output);
             return;
         }
         let mut watch_rest = false;
@@ -832,6 +871,21 @@ impl State {
             self.backend.schedule_render(&output);
             return;
         }
+        if let Follows::Closing { gone } = tracking.follows {
+            let closes = !cancelled && tracking.closes(gone, now);
+            let mut shell = self.common.shell.write();
+            // Its openness gets smaller when the finger moves up.
+            shell.motion.end_pull(!closes, -velocity);
+            drop(shell);
+            if closes && gone.is_none() {
+                self.go_back(&seat, time);
+            } else if !closes && gone.is_some() {
+                let action = self.edge_swipe_action(Edge::Top, &output);
+                self.run_edge_swipe_action(action, &seat, time);
+            }
+            self.backend.schedule_render(&output);
+            return;
+        }
         if tracking.follows == Follows::Sheet {
             let through = !cancelled && tracking.goes_through(now);
             // The action has already run, a second time closes what it has opened.
@@ -991,6 +1045,38 @@ impl State {
             };
             touch.motion(self, None, &event);
             touch.frame(self);
+        }
+    }
+
+    /// The client has closed the sheet from the top. If there is still a finger on it, the sheet goes
+    /// with this finger.
+    pub fn edge_swipe_sheet_closed(&mut self, output: &Output) {
+        let mut touches = self.common.client_touches.iter();
+        let (Some((slot, (seat, location))), None) = (touches.next(), touches.next()) else {
+            return;
+        };
+        if self.common.edge_swipe.is_some() {
+            return;
+        }
+        let position = location.as_global();
+        let mut tracking = Tracking::new(Follows::Closing { gone: Some(0.0) });
+        tracking.add(Instant::now(), 0.0);
+        let swipe = EdgeSwipe {
+            seat: seat.clone(),
+            output: output.clone(),
+            slot: *slot,
+            edge: Edge::Bottom,
+            start: position,
+            last: position,
+            in_bar: false,
+            done: true,
+            tracking: Some(tracking),
+            up: None,
+            hold_timer: None,
+        };
+        if self.common.shell.write().motion.hold_closing_sheet(output) {
+            self.cancel_client_touches();
+            self.common.edge_swipe = Some(swipe);
         }
     }
 

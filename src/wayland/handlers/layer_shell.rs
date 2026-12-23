@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::PendingLayer, utils::prelude::*};
+use crate::{
+    shell::{
+        PendingLayer,
+        motion::{self, Style},
+    },
+    utils::prelude::*,
+};
 use smithay::{
     desktop::{LayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output},
     output::Output,
@@ -76,6 +82,10 @@ impl WlrLayerShellHandler for State {
             shell.workspaces.recalculate();
 
             self.backend.schedule_render(&output);
+            drop(shell);
+            if motion::layer_style(layer.namespace()) == Some(Style::FromTop) {
+                self.edge_swipe_sheet_closed(&output);
+            }
         }
     }
 }

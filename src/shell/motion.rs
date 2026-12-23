@@ -145,7 +145,7 @@ const LAYER_STYLES: &[(&str, Style)] = &[
     (WORKSPACE_OVERVIEW_NAMESPACE, Style::Shrink),
 ];
 
-fn layer_style(namespace: &str) -> Option<Style> {
+pub fn layer_style(namespace: &str) -> Option<Style> {
     LAYER_STYLES
         .iter()
         .find(|(name, _)| *name == namespace)
@@ -781,6 +781,8 @@ pub struct Closing {
     geometry: Rectangle<i32, Logical>,
     style: Style,
     glide: Glide,
+    /// Follows a finger, see [`Motion::hold_closing_sheet`]
+    held: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -796,8 +798,7 @@ struct Stats {
 pub struct Motion {
     layers: Vec<LayerMotion>,
     closing: Vec<Closing>,
-    /// A finger pulls a sheet from the top of this output: how far down it is, as a part of the
-    /// output height
+    /// A finger moves the sheet from the top of this output: how far in place it is
     pull: Option<(Output, f64)>,
     app: Option<AppMotion>,
     slide: Option<Slide>,
@@ -824,7 +825,7 @@ impl Motion {
     pub fn is_animating(&self) -> bool {
         let now = Instant::now();
         self.dirty.swap(false, Ordering::SeqCst)
-            || !self.closing.is_empty()
+            || self.closing.iter().any(|closing| !closing.held)
             || self.layers.iter().any(|motion| match motion.phase {
                 Phase::Waiting => false,
                 Phase::Following(glide) | Phase::Moving(glide) => !glide.done(now),
@@ -860,7 +861,12 @@ impl Motion {
             zone_changed |= !keep && motion.style == Style::FromBottom;
             keep
         });
-        self.closing.retain(|closing| !closing.glide.done(now));
+        self.closing.retain(|closing| {
+            // One that was let go to come back waits in place for its client.
+            let waits = closing.glide.target() != 0.0
+                && now.saturating_duration_since(closing.glide.start) < CLIENT_TIMEOUT;
+            closing.held || waits || !closing.glide.done(now)
+        });
         let mut arrived = self.layers.len() + self.closing.len() != count;
         if let Some(app) = &self.app {
             let done = match app.phase {
@@ -990,10 +996,7 @@ impl Motion {
         match motion.phase {
             Phase::Waiting => (0.0, 0.0),
             Phase::Following(glide) => {
-                let pulled = self
-                    .pull
-                    .as_ref()
-                    .map_or(1.0, |(_, distance)| pulled_openness(*distance));
+                let pulled = self.pull.as_ref().map_or(1.0, |(_, openness)| *openness);
                 (glide.value(now) * pulled, glide.velocity(now) * pulled)
             }
             Phase::Moving(glide) => (glide.value(now), glide.velocity(now)),
@@ -1026,16 +1029,62 @@ impl Motion {
         })
     }
 
-    /// Whether a sheet from the top can follow the finger: not if it is already there.
+    /// Whether a sheet from the top can come with the finger: not if it is already there.
     pub fn can_pull(&self, output: &Output) -> bool {
-        !self.has_layer(output, &[Style::FromTop])
+        !self.has_sheet(output)
     }
 
     /// The finger that pulls a sheet from the top is `distance` below the edge, as a part of the
     /// output height. The sheet joins in as soon as its client has mapped it.
     pub fn pull(&mut self, output: &Output, distance: f64) {
-        self.pull = Some((output.clone(), distance));
+        self.pull = Some((output.clone(), pulled_openness(distance)));
         self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the sheet from the top is there.
+    pub fn has_sheet(&self, output: &Output) -> bool {
+        self.has_layer(output, &[Style::FromTop])
+    }
+
+    /// A finger pushes the sheet from the top out again, and has moved up by `distance`, as a part
+    /// of the output height.
+    pub fn push(&mut self, output: &Output, distance: f64) {
+        let now = Instant::now();
+        let map = layer_map_for_output(output);
+        let sheet = (map.layers()).find(|l| layer_style(l.namespace()) == Some(Style::FromTop));
+        if let Some(layer) = sheet {
+            // It is in place, or on its way there.
+            let there = Glide::new(1.0, 1.0, 0.0, now);
+            match self.layers.iter_mut().find(|motion| motion.layer == *layer) {
+                Some(motion) => {
+                    if let Phase::Moving(glide) = motion.phase {
+                        let caught = Glide::new(glide.value(now), 1.0, glide.velocity(now), now);
+                        motion.phase = Phase::Following(caught);
+                    }
+                }
+                None => self.layers.push(LayerMotion {
+                    layer: layer.clone(),
+                    output: output.clone(),
+                    style: Style::FromTop,
+                    phase: Phase::Following(there),
+                }),
+            }
+        }
+        self.pull = Some((output.clone(), (1.0 - distance).clamp(0.0, 1.0)));
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The client has just closed its sheet because of a finger that is still there. Let it follow
+    /// this finger with [`Motion::push`].
+    pub fn hold_closing_sheet(&mut self, output: &Output) -> bool {
+        let sheet = (self.closing.iter_mut().rev())
+            .find(|closing| closing.style == Style::FromTop && closing.output == *output);
+        let Some(sheet) = sheet else {
+            return false;
+        };
+        sheet.held = true;
+        self.pull = Some((output.clone(), 1.0));
+        true
     }
 
     /// The finger is gone. `velocity` is in output heights per second. Returns `true` if a sheet
@@ -1050,6 +1099,13 @@ impl Motion {
             let (openness, _) = self.openness(&self.layers[idx], now);
             let target = if open { 1.0 } else { 0.0 };
             self.layers[idx].phase = Phase::Moving(Glide::new(openness, target, velocity, now));
+        }
+        let pulled = self.pull.as_ref().map_or(1.0, |(_, openness)| *openness);
+        for closing in self.closing.iter_mut().filter(|closing| closing.held) {
+            closing.held = false;
+            let from = pulled;
+            let target = if open { 1.0 } else { 0.0 };
+            closing.glide = Glide::new(from, target, velocity, now);
         }
         self.pull = None;
         self.dirty.store(true, Ordering::SeqCst);
@@ -1528,6 +1584,7 @@ impl Motion {
             geometry,
             style,
             glide: Glide::new(openness, 0.0, velocity, now),
+            held: false,
         });
     }
 
@@ -1551,6 +1608,7 @@ impl Motion {
                 geometry,
                 style: Style::Grow,
                 glide: Glide::new(openness, 0.0, 0.0, Instant::now()),
+                held: false,
             });
         }
     }
@@ -1594,9 +1652,16 @@ impl Motion {
             .map(move |closing| {
                 let placement = closing
                     .style
-                    .placement(closing.geometry, closing.glide.value(now));
+                    .placement(closing.geometry, self.closing_openness(closing, now));
                 (&closing.snapshot, closing.location, placement)
             })
+    }
+
+    fn closing_openness(&self, closing: &Closing, now: Instant) -> f64 {
+        match &self.pull {
+            Some((_, openness)) if closing.held => *openness,
+            _ => closing.glide.value(now),
+        }
     }
 
     /// How far the workspace overview is in place.
