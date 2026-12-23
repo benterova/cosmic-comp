@@ -103,16 +103,17 @@ impl AppLabel {
     }
 }
 
-/// Closes all applications in the overview
-pub type ClearButton = Floating<ClearButtonInternal>;
+/// A button in the overview
+pub type RowButton = Floating<RowButtonInternal>;
 
-impl ClearButton {
-    pub fn clear_all(
+impl RowButton {
+    pub fn new(
+        label: String,
         output: &Output,
         evlh: LoopHandle<'static, crate::state::State>,
         theme: cosmic::Theme,
-    ) -> ClearButton {
-        Floating::from_program(ClearButtonInternal, output, evlh, theme)
+    ) -> RowButton {
+        Floating::from_program(RowButtonInternal(label), output, evlh, theme)
     }
 }
 
@@ -289,13 +290,13 @@ impl Program for EmptyTextInternal {
 }
 
 #[derive(Debug)]
-pub struct ClearButtonInternal;
+pub struct RowButtonInternal(String);
 
-impl Program for ClearButtonInternal {
+impl Program for RowButtonInternal {
     type Message = ();
 
     fn view(&self) -> cosmic::Element<'_, Self::Message> {
-        text(fl!("recents-clear-all"))
+        text(self.0.clone())
             .size(15)
             .wrapping(Wrapping::None)
             .apply(container)

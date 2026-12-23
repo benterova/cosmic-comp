@@ -136,6 +136,8 @@ pub struct TilingLayout {
     backdrop_id: Id,
     swapping_stack_surface_id: Id,
     last_overview_hover: Option<(Option<Instant>, TargetZone)>,
+    /// Two applications share the output in tablet mode, see [`split_screen`](crate::shell::split_screen)
+    pub split_screen: bool,
     pub theme: cosmic::Theme,
     pub appearance: AppearanceConfig,
 }
@@ -363,6 +365,7 @@ impl TilingLayout {
                 },
                 animation_start: None,
             },
+            split_screen: false,
             output: output.clone(),
             backdrop_id: Id::new(),
             swapping_stack_surface_id: Id::new(),
@@ -4198,12 +4201,45 @@ impl TilingLayout {
         );
     }
 
+    /// Put the middle of the divider between two applications there.
+    pub fn split_at(&mut self, position: i32) {
+        let gaps = self.gaps();
+        let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
+        let Some(root) = tree.root_node_id().cloned() else {
+            return;
+        };
+        if let Data::Group {
+            orientation,
+            sizes,
+            last_geometry: geo,
+            ..
+        } = tree.get_mut(&root).unwrap().data_mut()
+            && let [first, second] = sizes.as_mut_slice()
+        {
+            let start = match orientation {
+                Orientation::Vertical => geo.loc.x,
+                Orientation::Horizontal => geo.loc.y,
+            };
+            let total = *first + *second;
+            *first = (position - start).clamp(1, total - 1);
+            *second = total - *first;
+        }
+        let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
+        self.queue.push_tree(tree, None, blocker);
+    }
+
     fn gaps(&self) -> (i32, i32) {
+        if self.split_screen {
+            // The outer one takes back what the inner one adds at the edges of the output.
+            return (-DIVIDER_WIDTH, DIVIDER_WIDTH);
+        }
         let g = self.theme.cosmic().gaps;
         (g.0 as i32, g.1 as i32)
     }
 }
 
+/// Between two applications that share the output in tablet mode
+pub const DIVIDER_WIDTH: i32 = 16;
 const GAP_KEYBOARD: i32 = 8;
 const GAP_MOUSE: i32 = 32;
 const PLACEHOLDER_GAP_MOUSE: i32 = 8;

@@ -9,7 +9,7 @@
 use super::{
     CosmicSurface, Shell, Workspace,
     focus::FocusTarget,
-    motion::{Page, Snapshot},
+    motion::{Page, Picture, Snapshot},
     tablet::LayerMapExt,
 };
 use crate::{state::State, utils::prelude::*};
@@ -143,6 +143,8 @@ impl Shell {
                 fullscreen.cloned().chain(mapped)
             })
             .filter(|window| window.alive() && self.parent_of(window).is_none())
+            // Two that share the output are one place to go to.
+            .filter(|window| !self.is_second_of_split(window, seat))
             .collect();
         let current = self
             .active_space(output)
@@ -162,29 +164,45 @@ impl Shell {
 
     /// The last frame of `window`, for the place `side` beside the application on screen.
     pub fn page(&self, window: &CosmicSurface, output: &Output, side: i32) -> Option<Page> {
-        let (location, geometry) = self.window_place(window)?;
+        let (_, geometry) = self.window_place(window)?;
         let zone = layer_map_for_output(output).window_zone();
+        let partner = self.split_partner(window);
         let dialogs = self
             .workspaces
             .spaces()
             .filter(|workspace| workspace.window_place(window).is_some())
             .flat_map(|workspace| workspace.mapped())
             .map(|mapped| mapped.active_window())
-            .filter(|dialog| dialog != window && self.main_window(dialog) == *window)
+            .filter(|dialog| {
+                let main = self.main_window(dialog);
+                *dialog != main && (main == *window || Some(&main) == partner.as_ref())
+            })
             .filter_map(|dialog| {
                 let (location, _) = self.window_place(&dialog)?;
                 let snapshot = Snapshot::of_hidden(&*dialog.wl_surface()?)?;
                 Some((snapshot, location.as_logical().to_f64()))
             })
             .collect();
+        let picture = |window: &CosmicSurface| {
+            let (location, geometry) = self.window_place(window)?;
+            Some(Picture {
+                snapshot: Snapshot::of_hidden(&*window.wl_surface()?),
+                location: location.as_logical().to_f64(),
+                geometry: geometry.as_logical().to_f64(),
+                id: Id::new(),
+            })
+        };
+        let mut pictures = vec![picture(window)?];
+        pictures.extend(partner.as_ref().and_then(picture));
+        let is_pair = pictures.len() > 1;
+        let geometry = if is_pair { zone } else { geometry.as_logical() };
         Some(Page {
             side,
-            snapshot: Snapshot::of_hidden(&*window.wl_surface()?),
-            location: location.as_logical().to_f64(),
-            geometry: geometry.as_logical().to_f64(),
+            pictures,
+            geometry: geometry.to_f64(),
             dialogs,
-            fills_zone: geometry.size.w == zone.size.w && geometry.size.h == zone.size.h,
-            id: Id::new(),
+            fills_zone: geometry.size == zone.size,
+            ids: [Id::new(), Id::new()],
         })
     }
 }

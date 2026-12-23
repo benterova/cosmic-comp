@@ -27,4 +27,6 @@ window-menu-resize-edge-left = Left
 window-menu-resize-edge-right = Right
 window-menu-resize-edge-bottom = Bottom
 recents-clear-all = Clear all
+recents-split-screen = Split screen
+recents-choose-second = Tap the second application
 recents-empty = No open applications

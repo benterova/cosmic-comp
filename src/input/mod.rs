@@ -787,6 +787,7 @@ impl State {
 
                     let serial = SERIAL_COUNTER.next_serial();
                     self.recents_motion(None, position, event.time());
+                    self.divider_motion(position, None);
                     ptr.motion(
                         self,
                         new_under.clone(),
@@ -903,6 +904,7 @@ impl State {
 
                     let ptr = seat.get_pointer().unwrap();
                     self.recents_motion(None, position, event.time());
+                    self.divider_motion(position, None);
                     ptr.motion(
                         self,
                         under,
@@ -970,10 +972,12 @@ impl State {
                 if event.state() == ButtonState::Pressed {
                     let output = seat.active_output();
                     let position = seat.get_pointer().unwrap().current_location().as_global();
-                    if self.recents_down(&seat, &output, position, None, event.time()) {
+                    if self.recents_down(&seat, &output, position, None, event.time())
+                        || self.divider_down(&output, position, None)
+                    {
                         return;
                     }
-                } else if self.recents_up(None, event.time()) {
+                } else if self.recents_up(None, event.time()) || self.divider_up(None, false) {
                     return;
                 }
 
@@ -1642,6 +1646,7 @@ impl State {
                     let slot = event.slot();
                     if self.recents_down(&seat, &output, position, Some(slot), event.time())
                         || self.edge_swipe_down(&seat, &output, position, slot, event.time())
+                        || self.divider_down(&output, position, Some(slot))
                     {
                         return;
                     }
@@ -1726,6 +1731,7 @@ impl State {
 
                     if self.recents_motion(Some(event.slot()), position, event.time())
                         || self.edge_swipe_motion(event.slot(), position, event.time())
+                        || self.divider_motion(position, Some(event.slot()))
                     {
                         return;
                     }
@@ -1764,6 +1770,7 @@ impl State {
                     self.common.touch_points = self.common.touch_points.saturating_sub(1);
                     if self.recents_up(Some(event.slot()), event.time())
                         || self.edge_swipe_up(event.slot(), event.time())
+                        || self.divider_up(Some(event.slot()), false)
                     {
                         return;
                     }

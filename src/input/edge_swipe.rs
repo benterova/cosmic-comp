@@ -1197,6 +1197,10 @@ impl State {
             EdgeSwipeAction::NextWorkspace => Action::NextWorkspace,
             EdgeSwipeAction::PreviousWorkspace => Action::PreviousWorkspace,
             EdgeSwipeAction::CloseWindow => Action::Close,
+            EdgeSwipeAction::SplitScreen => {
+                self.toggle_split_screen(seat);
+                return;
+            }
             EdgeSwipeAction::Home => {
                 self.go_home(seat, &seat.active_output(), (0.0, 0.0));
                 return;

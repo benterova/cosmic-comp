@@ -9,7 +9,7 @@
 
 use super::{
     CosmicSurface,
-    element::gesture::{AppLabel, ClearButton, EmptyText},
+    element::gesture::{AppLabel, EmptyText, RowButton},
     motion::{Glide, Page, Placement},
 };
 use smithay::{
@@ -54,7 +54,7 @@ impl Value {
         }
     }
 
-    fn glides(&self, now: Instant) -> bool {
+    pub fn glides(&self, now: Instant) -> bool {
         matches!(self, Value::Gliding(glide) if !glide.done(now))
     }
 
@@ -98,6 +98,14 @@ enum Phase {
     Leaving(Glide),
 }
 
+/// Below the cards
+#[derive(Debug)]
+pub struct Buttons {
+    pub clear_all: RowButton,
+    pub split_screen: RowButton,
+    pub choose_second: RowButton,
+}
+
 /// How the row got to its place
 #[derive(Debug, Clone, Copy)]
 struct Arrival {
@@ -112,6 +120,9 @@ struct Arrival {
 pub enum Hit {
     Card(usize),
     ClearAll,
+    SplitScreen,
+    /// Tells to choose the second application
+    Choosing,
     /// The gesture bar
     Bar,
     Nothing,
@@ -132,7 +143,9 @@ pub struct Recents {
     raise: Value,
     /// Of the labels and what dims the background
     openness: Glide,
-    button: ClearButton,
+    buttons: Buttons,
+    /// Waits for the application that goes beside this one
+    choosing: Option<CosmicSurface>,
     /// Shown if there are no cards
     empty: EmptyText,
     /// The window that was on screen before
@@ -188,7 +201,7 @@ impl Recents {
         from: Option<Placement>,
         velocity: (f64, f64),
         openness: f64,
-        (button, empty): (ClearButton, EmptyText),
+        (buttons, empty): (Buttons, EmptyText),
         now: Instant,
     ) -> Self {
         let size = output.geometry().size.as_logical();
@@ -220,7 +233,8 @@ impl Recents {
             from: rest,
             raise: Value::Held(0.0),
             openness: Glide::new(openness, 1.0, 0.0, now),
-            button,
+            buttons,
+            choosing: None,
             empty,
         };
         // The finger may have moved another one to the middle.
@@ -340,16 +354,72 @@ impl Recents {
         })
     }
 
-    /// The button that closes everything, its center and its alpha
-    pub fn button(&self, now: Instant) -> Option<(&ClearButton, Point<f64, Logical>, f32)> {
+    /// The buttons that make sense now, their centers and their alpha
+    pub fn buttons(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (Hit, &RowButton, Point<f64, Logical>, f32)> + '_ {
+        const SPACE: i32 = 16;
         let size = self.size();
         let rest = rest(size);
         let height = size.h as f64;
         let bottom = height * (0.5 + rest.scale / 2.0) + rest.offset.y;
-        // In the middle of the space below the cards
-        let center = Point::new(size.w as f64 / 2.0, (bottom + height) / 2.0);
-        let has_cards = self.cards.iter().any(|card| card.closing.is_none());
-        has_cards.then_some((&self.button, center, self.openness(now) as f32))
+        let count = self.cards.iter().filter(|c| c.closing.is_none()).count();
+        let buttons = &self.buttons;
+        let shown = match count {
+            0 => vec![],
+            _ if self.choosing.is_some() => vec![(Hit::Choosing, &buttons.choose_second)],
+            1 => vec![(Hit::ClearAll, &buttons.clear_all)],
+            // Two that share the screen already
+            _ if self
+                .middle(now)
+                .is_some_and(|card| card.page.pictures.len() > 1) =>
+            {
+                vec![(Hit::ClearAll, &buttons.clear_all)]
+            }
+            _ => vec![
+                (Hit::SplitScreen, &buttons.split_screen),
+                (Hit::ClearAll, &buttons.clear_all),
+            ],
+        };
+        let width: i32 = shown
+            .iter()
+            .map(|(_, button)| button.size().w + SPACE)
+            .sum();
+        let mut left = (size.w - (width - SPACE)) as f64 / 2.0;
+        let alpha = self.openness(now) as f32;
+        shown.into_iter().map(move |(hit, button)| {
+            let width = button.size().w as f64;
+            // In the middle of the space below the cards
+            let center = Point::new(left + width / 2.0, (bottom + height) / 2.0);
+            left += width + SPACE as f64;
+            (hit, button, center, alpha)
+        })
+    }
+
+    fn middle(&self, now: Instant) -> Option<&Card> {
+        let idx = self.position.get(now).round().clamp(0.0, self.last());
+        self.cards.get(idx as usize)
+    }
+
+    /// The card in the middle gets another application beside it, which has to be chosen.
+    pub fn choose_second(&mut self, now: Instant) {
+        self.stop_choosing(now);
+        let middle = self.position.get(now).round().clamp(0.0, self.last()) as usize;
+        let lift = -0.05 * self.size().h as f64;
+        if let Some(card) = self.cards.get_mut(middle) {
+            // It is seen that this one is chosen.
+            card.lift.glide_to(lift, 0.0, now);
+            self.choosing = Some(card.window.clone());
+        }
+    }
+
+    pub fn stop_choosing(&mut self, now: Instant) -> Option<CosmicSurface> {
+        let first = self.choosing.take()?;
+        if let Some(card) = self.cards.iter_mut().find(|card| card.window == first) {
+            card.lift.glide_to(0.0, 0.0, now);
+        }
+        Some(first)
     }
 
     /// Whether the home screen may be seen behind it. Not when an application opens: it would
@@ -411,11 +481,11 @@ impl Recents {
     }
 
     pub fn hit(&self, point: Point<f64, Logical>, now: Instant) -> Hit {
-        if let Some((button, center, _)) = self.button(now) {
+        for (hit, button, center, _) in self.buttons(now) {
             // A bit more than it shows, as it is not high
             let size = button.size().to_f64() + Size::new(16.0, 16.0);
             if Rectangle::new(center - size.downscale(2.0).to_point(), size).contains(point) {
-                return Hit::ClearAll;
+                return hit;
             }
         }
         let base = self.base(now);
@@ -564,6 +634,16 @@ impl Recents {
         }
         if self.position.get(now) > self.last() {
             self.position.glide_to(self.last(), 0.0, now);
+        }
+    }
+
+    /// The first window now shares the output with the second one, and its card shows both.
+    pub fn pair(&mut self, [first, second]: [&CosmicSurface; 2], page: Page, now: Instant) {
+        if let Some(idx) = self.cards.iter().position(|card| card.window == *second) {
+            self.remove(idx, now);
+        }
+        if let Some(card) = self.cards.iter_mut().find(|card| card.window == *first) {
+            card.page = page;
         }
     }
 

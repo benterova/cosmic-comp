@@ -997,6 +997,8 @@ impl State {
                 }
             }
 
+            // Windows fill the screen in tablet mode, so this is the next best meaning.
+            Action::ToggleTiling if crate::shell::tablet::mode() => self.toggle_split_screen(seat),
             Action::ToggleTiling => {
                 if matches!(
                     self.common.config.cosmic_conf.autotile_behavior,

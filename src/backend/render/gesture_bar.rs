@@ -21,10 +21,12 @@ use smithay::{
     backend::renderer::{element::Id, gles::element::PixelShaderElement},
     input::Seat,
     output::Output,
-    utils::{Rectangle, Size},
+    utils::{Logical, Rectangle, Size},
 };
 
 const HANDLE_WIDTH: i32 = 136;
+/// Length of the handle on the divider between two applications
+const DIVIDER_HANDLE: i32 = 56;
 const HANDLE_HEIGHT: i32 = 5;
 /// Around the handle in the colour of the strip, for when it is above the wallpaper or a sheet
 const OUTLINE: i32 = 1;
@@ -35,6 +37,7 @@ struct Ids {
     handle: Id,
     outline: Id,
     cover: Id,
+    divider: [Id; 2],
     strips: [Id; 8],
 }
 
@@ -96,6 +99,7 @@ impl<'a> GestureBar<'a> {
             handle: Id::new(),
             outline: Id::new(),
             cover: Id::new(),
+            divider: [Id::new(), Id::new()],
             strips: std::array::from_fn(|_| Id::new()),
         })
     }
@@ -150,6 +154,43 @@ impl<'a> GestureBar<'a> {
             ));
         }
         elements
+    }
+
+    /// The handle on the divider between two applications, which is at `divider`, and what is behind
+    /// both of them in their `zone`
+    pub fn divider<R: AsGlowRenderer>(
+        &self,
+        renderer: &R,
+        divider: Rectangle<f64, Logical>,
+        zone: Rectangle<f64, Logical>,
+        ids: Option<&[Id; 2]>,
+        alpha: f32,
+    ) -> [PixelShaderElement; 2] {
+        let divider = divider.to_i32_round().as_local();
+        let [handle, behind] = ids.unwrap_or(&self.ids().divider);
+        let mut size = Size::from((HANDLE_HEIGHT, DIVIDER_HANDLE));
+        if divider.size.w > divider.size.h {
+            size = Size::from((size.h, size.w));
+        }
+        let loc = divider.loc + (divider.size - size).to_point().downscale(2);
+        [
+            BackdropShader::element(
+                renderer,
+                handle.clone(),
+                Rectangle::new(loc, size),
+                HANDLE_HEIGHT as f32 / 2.0,
+                0.85 * alpha,
+                self.foreground,
+            ),
+            BackdropShader::element(
+                renderer,
+                behind.clone(),
+                zone.to_i32_round().as_local(),
+                0.0,
+                alpha,
+                self.background,
+            ),
+        ]
     }
 
     /// The strip below maximized windows. Every one that is on screen needs its own `slot`.

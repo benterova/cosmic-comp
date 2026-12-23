@@ -23,6 +23,7 @@ impl State {
     pub fn forget_touches(&mut self) {
         self.common.touch_points = 0;
         self.recents_cancel();
+        self.divider_cancel();
         self.edge_swipe_cancel();
         self.cancel_client_touches();
     }

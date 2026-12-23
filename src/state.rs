@@ -13,7 +13,7 @@ use crate::{
         InputBackendId, PointerFocusState, client_touches::ClientTouches, edge_swipe::EdgeSwipe,
         gestures::GestureState, recents::RecentsTouch,
     },
-    shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState},
+    shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState, split_screen::DividerTouch},
     utils::prelude::OutputExt,
     wayland::{
         handlers::{data_device::get_dnd_icon, image_copy_capture::SessionHolder},
@@ -258,6 +258,8 @@ pub struct Common {
     /// Fingers currently on touchscreens
     pub touch_points: u32,
     pub client_touches: ClientTouches,
+    /// Moves the divider between two applications
+    pub divider_touch: Option<DividerTouch>,
     /// Where the last finger went down
     pub touch_source: Option<InputBackendId>,
 
@@ -808,6 +810,7 @@ impl State {
                 recents_touch: None,
                 touch_points: 0,
                 client_touches: Default::default(),
+                divider_touch: None,
                 touch_source: None,
                 ei_seats: std::collections::HashMap::new(),
                 ei_keyboard_source: std::collections::HashMap::new(),

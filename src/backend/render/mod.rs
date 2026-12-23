@@ -869,7 +869,7 @@ where
                 elements.push(CosmicElement::Zoom(elem))
             });
         }
-        if let Some((button, center, alpha)) = recents.button(frame_time) {
+        for (_, button, center, alpha) in recents.buttons(frame_time) {
             button.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
                 elements.push(CosmicElement::Zoom(elem))
             });
@@ -1202,8 +1202,13 @@ where
                     }
                 }
                 if workspace.handle == current.0 {
-                    for (idx, (page, look)) in shell.motion.pages(output, frame_time).enumerate() {
-                        page_elements(renderer, output, page, &look, &mut |elem| {
+                    let divided = (shell.motion.divider_on(output)).map(|d| d.page(frame_time));
+                    let divided = divided
+                        .iter()
+                        .map(|page| (page, Look::flat(Placement::REST)));
+                    let pages = shell.motion.pages(output, frame_time).chain(divided);
+                    for (idx, (page, look)) in pages.enumerate() {
+                        page_elements(renderer, output, &bar, page, &look, &mut |elem| {
                             elements.extend(
                                 place_moved(elem, &look.placement).map(CosmicElement::Workspace),
                             )
@@ -1239,7 +1244,8 @@ where
                     Some(FocusTarget::Fullscreen(_))
                 );
                 if !fullscreen_on_top
-                    && let Some(alpha) = workspace.floating_layer.maximized_openness()
+                    && let Some(alpha) = (workspace.is_split_screen().then_some(1.0))
+                        .or_else(|| workspace.floating_layer.maximized_openness())
                     && let Some(elem) = bar.strip(renderer, slot, alpha * app.alpha)
                     && let Some(elem) = place(elem.into(), &app)
                 {
@@ -1250,6 +1256,21 @@ where
                             Relocate::Relative,
                         ),
                     ));
+                }
+                let place_app = |elem: PixelShaderElement| {
+                    place(elem.into(), &app).map(|elem| {
+                        CosmicElement::Workspace(RelocateRenderElement::from_element(
+                            elem,
+                            (offset.to_f64() + app.offset).to_physical_precise_round(scale),
+                            Relocate::Relative,
+                        ))
+                    })
+                };
+                let mut behind = None;
+                if !fullscreen_on_top && let Some((divider, zone)) = workspace.divider() {
+                    let [handle, back] = bar.divider(renderer, divider, zone, None, app.alpha);
+                    elements.extend(place_app(handle));
+                    behind = place_app(back);
                 }
                 workspace.render(
                     renderer,
@@ -1273,6 +1294,7 @@ where
                         }
                     },
                 );
+                elements.extend(behind);
                 elements.extend(dim);
             }
         };
@@ -1309,6 +1331,7 @@ fn overview_dim<R: AsGlowRenderer>(
 fn page_elements<R>(
     renderer: &R,
     output: &Output,
+    bar: &GestureBar<'_>,
     page: &Page,
     look: &Look,
     push: &mut dyn FnMut(WorkspaceRenderElement<R>),
@@ -1326,30 +1349,54 @@ fn page_elements<R>(
             push(elem.into());
         }
     }
-    let Some(snapshot) = &page.snapshot else {
-        push(
-            BackdropShader::element(
-                renderer,
-                page.id.clone(),
-                page.geometry.to_i32_round().as_local(),
-                radius as f32,
-                alpha,
-                [0.2; 3],
-            )
-            .into(),
-        );
-        return;
-    };
-    if radius < 0.5 {
-        for elem in snapshot.elements(renderer, page.location, scale, alpha) {
-            push(elem.into());
-        }
-        return;
+    let mut behind = None;
+    if let Some(divider) = page.divider() {
+        let [handle, back] = bar.divider(renderer, divider, page.geometry, Some(&page.ids), alpha);
+        push(handle.into());
+        behind = Some(back);
     }
-    let elements =
-        snapshot.rounded_elements(renderer, page.location, scale, alpha, page.geometry, radius);
-    for elem in elements {
-        push(elem.into());
+    let is_pair = page.pictures.len() > 1;
+    for picture in &page.pictures {
+        let geometry = picture.geometry;
+        if geometry.size.w < 1.0 || geometry.size.h < 1.0 {
+            continue;
+        }
+        if let Some(snapshot) = &picture.snapshot {
+            // Two of them may still have another size, so they are cut.
+            if radius < 0.5 && !is_pair {
+                for elem in snapshot.elements(renderer, picture.location, scale, alpha) {
+                    push(elem.into());
+                }
+            } else {
+                let elements = snapshot.rounded_elements(
+                    renderer,
+                    picture.location,
+                    scale,
+                    alpha,
+                    geometry,
+                    radius,
+                );
+                for elem in elements {
+                    push(elem.into());
+                }
+            }
+        }
+        if picture.snapshot.is_none() || is_pair {
+            push(
+                BackdropShader::element(
+                    renderer,
+                    picture.id.clone(),
+                    geometry.to_i32_round().as_local(),
+                    radius as f32,
+                    alpha,
+                    [0.2; 3],
+                )
+                .into(),
+            );
+        }
+    }
+    if let Some(behind) = behind {
+        push(behind.into());
     }
 }
 

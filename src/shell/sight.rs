@@ -145,6 +145,14 @@ impl State {
             }
         }
 
+        let partners = |windows: &[CosmicSurface]| {
+            (windows.iter())
+                .filter_map(|window| shell.split_partner(window))
+                .collect::<Vec<_>>()
+        };
+        seen.extend(partners(&seen));
+        near.extend(partners(&near));
+
         let mut is_new = false;
         for workspace in shell.workspaces.spaces() {
             let is_captured =

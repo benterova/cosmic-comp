@@ -108,6 +108,7 @@ pub mod quick_switch;
 pub mod recents;
 mod seats;
 pub mod sight;
+pub mod split_screen;
 pub mod tablet;
 mod workspace;
 pub mod zoom;
@@ -1631,6 +1632,9 @@ impl Common {
         }
 
         let bar_changed = tablet::set_bar(&self.config.cosmic_conf);
+        if tablet::mode() && !self.config.cosmic_conf.tablet_mode {
+            shell_ref.end_all_split_screens(&mut workspace_state, &self.event_loop_handle);
+        }
         if tablet::set_mode(self.config.cosmic_conf.tablet_mode) {
             self.xdg_shell_state
                 .replace_capabilities(tablet::capabilities());
@@ -1669,6 +1673,7 @@ impl Common {
             &self.xdg_activation_state,
             &mut self.workspace_state.update(),
         );
+        self.refresh_split_screen();
         self.popups.cleanup();
         self.toplevel_info_state.refresh(&self.workspace_state);
         self.refresh_idle_inhibit();
@@ -3113,6 +3118,12 @@ impl Shell {
                 };
                 (handle, output.unwrap_or_else(|| seat.active_output()), None)
             }
+        };
+        // Two applications side by side stay together, a third one gets its own place.
+        let workspace_handle = if opens_maximized && !should_be_fullscreen {
+            self.beside_split_screen(workspace_handle, &output, &mut workspace_state.update())
+        } else {
+            workspace_handle
         };
 
         // this is beyond stupid, just to make the borrow checker happy

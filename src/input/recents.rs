@@ -8,13 +8,14 @@
 
 use super::swipe_up::SwipeUp;
 use crate::{
+    fl,
     shell::{
         CosmicSurface, SeatExt,
-        element::gesture::{AppLabel, ClearButton, EmptyText},
+        element::gesture::{AppLabel, EmptyText, RowButton},
         focus::target::KeyboardFocusTarget,
         home,
         motion::CLIENT_TIMEOUT,
-        recents::{Card, Hit},
+        recents::{Buttons, Card, Hit},
         tablet::{self, BAR_HEIGHT},
     },
     state::State,
@@ -101,12 +102,17 @@ impl State {
             })
             .collect::<Vec<_>>();
         let current = current.and_then(|c| cards.iter().position(|card| card.window == c));
-        let button = ClearButton::clear_all(output, evlh.clone(), theme.clone());
+        let button = |label| RowButton::new(label, output, evlh.clone(), theme.clone());
+        let buttons = Buttons {
+            clear_all: button(fl!("recents-clear-all")),
+            split_screen: button(fl!("recents-split-screen")),
+            choose_second: button(fl!("recents-choose-second")),
+        };
         let empty = EmptyText::no_apps(output, evlh, theme);
         shell.hide_windows(output);
         shell
             .motion
-            .show_recents(output, cards, current, velocity, (button, empty));
+            .show_recents(output, cards, current, velocity, (buttons, empty));
         drop(shell);
         // Nothing in it takes keys, and what is below must not get them.
         Shell::set_focus(self, None, seat, None, false);
@@ -310,11 +316,18 @@ impl State {
         };
         let mut closing = Vec::new();
         let mut open = None;
+        let mut pair = None;
         let mut goes_home = None;
         match (touch.follows, touch.hit) {
             (Follows::Nothing { stopped: true }, _) => recents.release(0.0, now),
             (_, Hit::Card(idx)) if matches!(touch.follows, Follows::Nothing { .. }) => {
-                open = recents.window(idx).cloned();
+                let window = recents.window(idx).cloned();
+                match recents.stop_choosing(now) {
+                    Some(first) => {
+                        pair = window.filter(|second| *second != first).map(|w| (first, w));
+                    }
+                    None => open = window,
+                }
             }
             (Follows::Nothing { .. }, Hit::ClearAll) => {
                 closing.extend(recents.windows().cloned());
@@ -322,7 +335,11 @@ impl State {
                     recents.close(idx, 0.0, now);
                 }
             }
+            (Follows::Nothing { .. }, Hit::SplitScreen) => recents.choose_second(now),
             (Follows::Nothing { .. }, Hit::Bar) => {}
+            // Beside the cards, or the text that says to choose one
+            (Follows::Nothing { .. }, _) if recents.stop_choosing(now).is_some() => {}
+            (Follows::Nothing { .. }, Hit::Choosing) => {}
             (Follows::Nothing { .. }, _) => goes_home = Some(0.0),
             (Follows::Row(_), _) => recents.release(sideways, now),
             (Follows::Card(idx), _) => {
@@ -341,7 +358,15 @@ impl State {
             }
         }
         shell.motion.redraw();
+        // Two that share the output go together.
+        let partners = (closing.iter())
+            .filter_map(|window| shell.split_partner(window))
+            .collect::<Vec<_>>();
+        closing.extend(partners);
         drop(shell);
+        if let Some((first, second)) = &pair {
+            self.split_screen(&seat, &output, [first, second]);
+        }
         if !closing.is_empty() {
             for window in closing {
                 window.close();
@@ -464,7 +489,7 @@ impl State {
 }
 
 /// Whether a surface of the shell is above the row at this point, for example the panel.
-fn is_covered(output: &Output, point: Point<f64, Logical>) -> bool {
+pub fn is_covered(output: &Output, point: Point<f64, Logical>) -> bool {
     let map = layer_map_for_output(output);
     [Layer::Overlay, Layer::Top].into_iter().any(|layer| {
         map.layers_on(layer).any(|surface| {

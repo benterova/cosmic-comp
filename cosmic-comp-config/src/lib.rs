@@ -190,6 +190,9 @@ pub enum EdgeSwipeAction {
     /// Show the home screen, or all applications if it is already there. For the bottom edge in
     /// tablet mode. Without a home screen this is the same as `AppLibrary`.
     Home,
+    /// Show the application on screen and the last used one side by side, or end that. Tablet mode
+    /// only
+    SplitScreen,
     /// Run a command
     Spawn(String),
 }

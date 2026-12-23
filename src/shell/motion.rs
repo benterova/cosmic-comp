@@ -13,9 +13,10 @@ use crate::{
     },
     shell::{
         CosmicSurface,
-        element::gesture::{BackArrow, ClearButton, EmptyText},
+        element::gesture::{BackArrow, EmptyText},
         home,
-        recents::{self, GAP, Recents, beside},
+        recents::{self, Buttons, GAP, Recents, beside},
+        split_screen::{self, DividerMotion},
         tablet,
     },
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
@@ -659,17 +660,38 @@ enum SlidePhase {
 pub struct Page {
     /// -1 for the older one on the left, 1 for the newer one on the right, 0 for the one on screen
     pub side: i32,
-    pub snapshot: Option<Snapshot>,
-    /// Location of the surface, relative to the output
-    pub location: Point<f64, Logical>,
-    /// Of the window, relative to the output
+    /// One window, or two that share the output
+    pub pictures: Vec<Picture>,
+    /// Of all of it, relative to the output
     pub geometry: Rectangle<f64, Logical>,
     /// The dialogs above it with their locations, front to back
     pub dialogs: Vec<(Snapshot, Point<f64, Logical>)>,
     /// Whether it fills the area above the gesture bar
     pub fills_zone: bool,
-    /// Of what is drawn if there is no frame
+    /// Of what is behind two windows, and of the handle between them
+    pub ids: [Id; 2],
+}
+
+/// The last frame of a window. The rest of its place is filled.
+#[derive(Debug)]
+pub struct Picture {
+    pub snapshot: Option<Snapshot>,
+    /// Of the surface, relative to the output
+    pub location: Point<f64, Logical>,
+    /// What of the output it has
+    pub geometry: Rectangle<f64, Logical>,
+    /// Of what fills it
     pub id: Id,
+}
+
+impl Page {
+    /// The space between two windows that share the output
+    pub fn divider(&self) -> Option<Rectangle<f64, Logical>> {
+        match self.pictures.as_slice() {
+            [a, b] => Some(split_screen::between(a.geometry, b.geometry)),
+            _ => None,
+        }
+    }
 }
 
 /// How to draw a [`Page`]
@@ -684,7 +706,7 @@ pub struct Look {
 
 impl Look {
     /// In a row of applications of full size
-    fn flat(placement: Placement) -> Look {
+    pub fn flat(placement: Placement) -> Look {
         Look {
             placement,
             radius: 0.0,
@@ -804,6 +826,8 @@ pub struct Motion {
     slide: Option<Slide>,
     recents: Option<Recents>,
     back: Option<BackMotion>,
+    /// Between two applications that share the output
+    pub divider: Option<DividerMotion>,
     /// One more frame is needed to show the final state
     dirty: AtomicBool,
     stats: Mutex<Option<Stats>>,
@@ -818,6 +842,7 @@ impl Motion {
         self.slide = None;
         self.recents = None;
         self.back = None;
+        self.divider = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -835,6 +860,10 @@ impl Motion {
                 !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
             })
             || self.slide.as_ref().is_some_and(|slide| slide.glides(now))
+            || self
+                .divider
+                .as_ref()
+                .is_some_and(|divider| !divider.is_held())
             || self
                 .recents
                 .as_ref()
@@ -899,6 +928,10 @@ impl Motion {
             self.back = None;
             arrived = true;
         }
+        if (self.divider.as_ref()).is_some_and(|divider| divider.is_over(now)) {
+            self.divider = None;
+            arrived = true;
+        }
         if arrived {
             self.dirty.store(true, Ordering::SeqCst);
         }
@@ -908,6 +941,7 @@ impl Motion {
             && self.slide.is_none()
             && !(self.recents.as_ref()).is_some_and(|recents| recents.moves(now))
             && self.back.is_none()
+            && self.divider.is_none()
             && let Some(stats) = self.stats.lock().unwrap().take()
         {
             info!(
@@ -929,6 +963,7 @@ impl Motion {
             && self.slide.is_none()
             && !(self.recents.as_ref()).is_some_and(|recents| recents.moves(now))
             && self.back.is_none()
+            && self.divider.is_none()
             && !self.layers.iter().any(moves)
         {
             return;
@@ -1223,7 +1258,7 @@ impl Motion {
 
     pub fn set_main(&mut self, page: Option<Page>) {
         if let Some(app) = self.app.as_mut() {
-            app.main = page.filter(|page| page.snapshot.is_some());
+            app.main = page.filter(|page| page.pictures.iter().any(|p| p.snapshot.is_some()));
         }
     }
 
@@ -1452,6 +1487,11 @@ impl Motion {
     pub fn draws_app(&self, output: &Output) -> bool {
         self.recents_on(output).is_some()
             || (self.app.as_ref()).is_some_and(|app| app.output == *output && app.main.is_some())
+            || self.divider_on(output).is_some()
+    }
+
+    pub fn divider_on(&self, output: &Output) -> Option<&DividerMotion> {
+        (self.divider.as_ref()).filter(|divider| divider.output == *output)
     }
 
     /// The overview, also while it goes away
@@ -1483,7 +1523,7 @@ impl Motion {
         cards: Vec<recents::Card>,
         current: Option<usize>,
         velocity: (f64, f64),
-        texts: (ClearButton, EmptyText),
+        texts: (Buttons, EmptyText),
     ) {
         let now = Instant::now();
         let openness = self.chrome(output, now);

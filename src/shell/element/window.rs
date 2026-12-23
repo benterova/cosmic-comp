@@ -165,7 +165,10 @@ impl CosmicWindowInternal {
 
     /// returns if the window has any current or pending server-side decorations
     pub fn has_ssd(&self, pending: bool) -> bool {
-        !self.window.is_decorated(pending) && !(tablet::mode() && self.window.is_maximized(pending))
+        !self.window.is_decorated(pending)
+            && !(tablet::mode()
+                && (self.window.is_maximized(pending)
+                    || self.window.is_tiled(pending).unwrap_or(false)))
     }
 
     /// returns if the window is currently tiled
