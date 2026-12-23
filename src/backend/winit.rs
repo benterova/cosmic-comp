@@ -5,7 +5,10 @@ use crate::{
     config::ScreenFilter,
     shell::{Devices, SeatExt},
     state::{BackendData, Common},
-    utils::prelude::*,
+    utils::{
+        prelude::*,
+        render_stats::{Part, RenderStats},
+    },
     wayland::protocols::drm::WlDrmState,
 };
 use anyhow::{Context, Result, anyhow};
@@ -44,11 +47,15 @@ pub struct WinitState {
     output: Output,
     damage_tracker: OutputDamageTracker,
     screen_filter_state: ScreenFilterStorage,
+    stats: Option<RenderStats>,
 }
 
 impl WinitState {
     #[profiling::function]
     pub fn render_output(&mut self, state: &mut Common) -> Result<()> {
+        if let Some(stats) = &mut self.stats {
+            stats.start();
+        }
         let age = self.backend.buffer_age().unwrap_or(0);
         let (renderer, mut fb) = self
             .backend
@@ -69,12 +76,18 @@ impl WinitState {
         ) {
             Ok(RenderOutputResult { damage, states, .. }) => {
                 std::mem::drop(fb);
+                if let Some(stats) = &mut self.stats {
+                    stats.done(Part::Draw);
+                }
                 self.backend
                     .submit(damage.map(|x| x.as_slice()))
                     .with_context(|| "Failed to submit buffer for display")?;
                 state.send_frames(&self.output, None);
                 state.update_primary_output(&self.output, &states);
                 state.send_dmabuf_feedback(&self.output, &states, |_| None);
+                if let Some(stats) = &mut self.stats {
+                    stats.done(Part::Rest);
+                }
                 if damage.is_some() {
                     let mut output_presentation_feedback = state
                         .shell
@@ -219,6 +232,7 @@ pub fn init_backend(
         backend,
         output: output.clone(),
         damage_tracker: OutputDamageTracker::from_output(&output),
+        stats: RenderStats::new(),
         screen_filter_state: ScreenFilterStorage::default(),
     });
 

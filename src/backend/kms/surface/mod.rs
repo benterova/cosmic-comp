@@ -10,7 +10,10 @@ use crate::{
     config::ScreenFilter,
     shell::Shell,
     state::SurfaceDmabufFeedback,
-    utils::prelude::*,
+    utils::{
+        prelude::*,
+        render_stats::{self, Part, RenderStats},
+    },
     wayland::handlers::{
         compositor::recursive_frame_time_estimation,
         image_copy_capture::{FrameHolder, PendingImageCopyData, SessionData, submit_buffer},
@@ -147,6 +150,7 @@ pub struct SurfaceThreadState {
     mirroring: Option<Output>,
     screen_filter: ScreenFilter,
     postprocess_textures: HashMap<DrmNode, PostprocessState>,
+    stats: Option<RenderStats>,
 
     shell: Arc<parking_lot::RwLock<Shell>>,
 
@@ -283,7 +287,9 @@ impl Surface {
                     if output_clone.mirroring().is_some() {
                         return;
                     }
-                    state.common.send_frames(&output_clone, Some(sequence));
+                    render_stats::callbacks(|| {
+                        state.common.send_frames(&output_clone, Some(sequence))
+                    });
                 }
                 Event::Msg(SurfaceCommand::RenderStates(states)) => {
                     if output_clone.mirroring().is_some() {
@@ -546,6 +552,7 @@ fn surface_thread(
         mirroring: None,
         screen_filter,
         postprocess_textures: HashMap::new(),
+        stats: RenderStats::new(),
 
         shell,
         loop_handle: event_loop.handle(),
@@ -1019,6 +1026,9 @@ impl SurfaceThreadState {
         };
 
         self.timings.start_render(&self.clock);
+        if let Some(stats) = &mut self.stats {
+            stats.start();
+        }
 
         let mut additional_frame_flags = FrameFlags::empty();
         let mut remove_frame_flags = FrameFlags::empty();
@@ -1084,6 +1094,10 @@ impl SurfaceThreadState {
         };
         self.timings.set_vrr(vrr);
         self.timings.elements_done(&self.clock);
+        if let Some(stats) = &mut self.stats {
+            stats.elements(elements.len());
+            stats.done(Part::Elements);
+        }
 
         // we can't use the elements after `compositor.render_frame`,
         // so let's collect everything we need for screencopy now
@@ -1309,6 +1323,9 @@ impl SurfaceThreadState {
             )
         };
         self.timings.draw_done(&self.clock);
+        if let Some(stats) = &mut self.stats {
+            stats.done(Part::Draw);
+        }
 
         match res {
             Ok(frame_result) => {
@@ -1335,6 +1352,9 @@ impl SurfaceThreadState {
                 match compositor.queue_frame(feedback) {
                     x @ Ok(()) | x @ Err(FrameError::EmptyFrame) => {
                         self.timings.submitted_for_presentation(&self.clock);
+                        if let Some(stats) = &mut self.stats {
+                            stats.done(Part::Queue);
+                        }
 
                         // Update `state` after `queue_frame`, before any early return from errors
                         if x.is_ok() {
@@ -1410,6 +1430,9 @@ impl SurfaceThreadState {
 
         for device in self.api.devices_mut()? {
             device.renderer_mut().cleanup_texture_cache()?;
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.done(Part::Rest);
         }
 
         Ok(())

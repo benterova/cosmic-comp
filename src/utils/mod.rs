@@ -8,6 +8,7 @@ pub mod global;
 pub mod iced;
 pub mod prelude;
 pub mod quirks;
+pub mod render_stats;
 pub mod rlimit;
 pub mod screenshot;
 pub mod tween;
