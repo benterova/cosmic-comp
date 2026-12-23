@@ -851,6 +851,11 @@ where
         .motion
         .app_placement(output, frame_time)
         .unwrap_or(Placement::REST);
+    if let Some((label, center, alpha)) = shell.motion.close_label(output, frame_time) {
+        label.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
+            elements.push(CosmicElement::Zoom(elem))
+        });
+    }
     if tablet::motion() {
         motion::register_renderer(renderer);
         shell.motion.frame(frame_time);

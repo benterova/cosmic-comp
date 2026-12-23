@@ -63,9 +63,11 @@ mod device;
 pub(crate) mod drm_helpers;
 pub mod render;
 mod surface;
+mod vibration;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
+use vibration::Vibration;
 
 use super::render::{CLEAR_COLOR, CursorMode, output_elements};
 
@@ -80,6 +82,7 @@ pub struct KmsState {
 
     pub session: LibSeatSession,
     libinput: Libinput,
+    vibration: Vibration,
 
     pub syncobj_state: Option<DrmSyncobjState>,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -138,6 +141,7 @@ pub fn init_backend(
 
         session,
         libinput: libinput_context,
+        vibration: Vibration::default(),
 
         syncobj_state: None,
         dmabuf_global: None,
@@ -521,6 +525,7 @@ impl State {
     fn pause_session(&mut self) {
         let backend = self.backend.kms();
         backend.libinput.suspend();
+        backend.vibration.close(&mut backend.session);
         for device in backend.drm_devices.values_mut() {
             if let Some(lease_state) = device.inner.leasing_global.as_mut() {
                 lease_state.suspend();
@@ -722,6 +727,10 @@ impl State {
 }
 
 impl KmsState {
+    pub fn vibrate(&mut self, duration: Duration) {
+        self.vibration.play(&mut self.session, duration);
+    }
+
     pub fn switch_vt(&mut self, num: i32) -> Result<(), anyhow::Error> {
         self.session.change_vt(num).map_err(Into::into)
     }

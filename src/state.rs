@@ -393,6 +393,13 @@ impl BackendData {
         }
     }
 
+    /// Vibrate if the device can.
+    pub fn vibrate(&mut self, duration: Duration) {
+        if let BackendData::Kms(state) = self {
+            state.vibrate(duration);
+        }
+    }
+
     pub fn schedule_render(&mut self, output: &Output) {
         match self {
             BackendData::Winit(_) => {} // We cannot do this on the winit backend.

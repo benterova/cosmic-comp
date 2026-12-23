@@ -3325,6 +3325,15 @@ impl Shell {
         }
     }
 
+    /// Whether a window is there, minimized or not.
+    pub fn has_window(&self, window: &CosmicSurface) -> bool {
+        self.element_for_surface(window).is_some()
+            || self
+                .workspaces
+                .spaces()
+                .any(|workspace| workspace.window_place(window).is_some())
+    }
+
     /// Where a window is on its output: the location of its surface and its geometry.
     pub fn window_place(
         &self,
