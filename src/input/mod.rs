@@ -97,6 +97,7 @@ pub mod actions;
 pub mod back;
 pub mod edge_swipe;
 pub mod gestures;
+pub mod osk;
 pub mod tablet_emu;
 
 /// Identifies the input backend instance an event came from, used to disambiguate device ids
@@ -1525,6 +1526,14 @@ impl State {
                     let under = State::surface_under(position, &output, &shell)
                         .map(|(target, pos)| (target, pos.as_logical()));
                     let focus_target = State::element_under(position, &output, &shell, &seat);
+                    // Where the touched surface starts, for the on-screen keyboard
+                    let surface_top = match focus_target.as_ref() {
+                        Some(KeyboardFocusTarget::Element(mapped)) => shell
+                            .element_geometry(mapped)
+                            .map(|geometry| f64::from(geometry.loc.y)),
+                        _ => under.as_ref().map(|(_, location)| location.y),
+                    }
+                    .unwrap_or_default();
 
                     std::mem::drop(shell);
 
@@ -1533,6 +1542,14 @@ impl State {
                         return;
                     }
                     self.common.shell.write().use_order.settle();
+                    let touched = under.as_ref().and_then(|(target, _)| target.wl_surface());
+                    if back::dismiss_popups_outside(&seat, touched.as_deref()) {
+                        return;
+                    }
+
+                    if let Some(surface) = focus_target.as_ref().and_then(|t| t.wl_surface()) {
+                        osk::touched(surface.id(), position.as_logical(), surface_top);
+                    }
 
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
@@ -1602,6 +1619,7 @@ impl State {
                     if self.edge_swipe_motion(event.slot(), position, event.time()) {
                         return;
                     }
+                    osk::moved(position.as_logical());
 
                     let touch = seat.get_touch().unwrap();
                     touch.motion(
@@ -1634,6 +1652,7 @@ impl State {
                     if self.edge_swipe_up(event.slot(), event.time()) {
                         return;
                     }
+                    self.osk_finger_lifted();
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
                     touch.up(

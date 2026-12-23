@@ -25,7 +25,9 @@ use smithay::{
         keyboard::{FilterResult, Keycode},
     },
     output::Output,
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::SERIAL_COUNTER,
+    wayland::seat::WaylandFocus,
 };
 use std::time::Duration;
 
@@ -121,5 +123,29 @@ fn dismiss_popup(seat: &Seat<State>) -> bool {
     if !grab.has_ended() {
         data.set(Some(grab));
     }
+    true
+}
+
+/// A finger went down outside of the open menus: close them all. Returns `true` if the touch did that and is used up.
+///
+/// Popup grabs of Smithay only see the pointer and the keyboard. A touch of the client that owns the menus is left to it.
+pub fn dismiss_popups_outside(seat: &Seat<State>, touched: Option<&WlSurface>) -> bool {
+    let Some(data) = seat.user_data().get::<PopupGrabData>() else {
+        return false;
+    };
+    let Some(mut grab) = data.take().filter(|grab| !grab.has_ended()) else {
+        return false;
+    };
+    let owner = grab.current_grab();
+    let inside = owner
+        .as_ref()
+        .and_then(|target| target.wl_surface())
+        .zip(touched)
+        .is_some_and(|(menu, touched)| menu.id().same_client_as(&touched.id()));
+    if inside {
+        data.set(Some(grab));
+        return false;
+    }
+    grab.ungrab(PopupUngrabStrategy::All);
     true
 }

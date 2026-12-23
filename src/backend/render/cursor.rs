@@ -763,7 +763,8 @@ impl CursorStateInner {
             current_image: None,
             image_cache: Vec::new(),
 
-            hidden: None,
+            // Nobody has moved a pointer yet, and a tablet may not have one.
+            hidden: Some(HideReason::Touch),
             last_pointer_activity: Instant::now(),
             idle_timer: None,
             last_armed: None,
