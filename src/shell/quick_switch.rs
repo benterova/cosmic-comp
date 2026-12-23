@@ -108,8 +108,11 @@ impl Shell {
         window
     }
 
-    /// The application the user sees on `workspace`.
+    /// The application the user sees on `workspace`, `None` on the home screen.
     pub fn app_on(&self, workspace: &Workspace, seat: &Seat<State>) -> Option<CosmicSurface> {
+        if self.at_home(&workspace.output) {
+            return None;
+        }
         let window = match workspace.focus_stack.get(seat).last()? {
             FocusTarget::Window(mapped) => mapped.active_window(),
             FocusTarget::Fullscreen(surface) => surface.clone(),

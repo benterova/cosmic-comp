@@ -63,7 +63,8 @@ pub fn shows_fullscreen(
     matches!(
         workspace.focus_stack.get(seat).last(),
         Some(FocusTarget::Fullscreen(_))
-    ) && !shell.motion.has_layer(output, SHELL)
+    ) && !shell.at_home(output)
+        && !shell.motion.has_layer(output, SHELL)
         && !shell.motion.moves_app(output)
 }
 

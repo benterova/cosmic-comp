@@ -2927,6 +2927,8 @@ impl State {
                             return ControlFlow::Break(Ok(Some(element)));
                         }
                     }
+                    Stage::WorkspacePopups { .. } | Stage::Workspace { .. }
+                        if shell.at_home(output) => {}
                     Stage::WorkspacePopups { workspace, offset } => {
                         let location = global_pos + offset.as_global().to_f64();
                         let output = workspace.output();
@@ -3094,6 +3096,8 @@ impl State {
                             return ControlFlow::Break(Ok(Some(under)));
                         }
                     }
+                    Stage::WorkspacePopups { .. } | Stage::Workspace { .. }
+                        if shell.at_home(output) => {}
                     Stage::WorkspacePopups { workspace, offset } => {
                         let global_pos = global_pos + offset.to_f64().as_global();
                         if let Some(under) =

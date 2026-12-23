@@ -224,7 +224,10 @@ fn render_input_order_internal<R: 'static>(
         .zip(fullscreen)
         .is_some_and(|(target, fullscreen)| target == &fullscreen.surface);
     let overview_is_open = workspace_overview_is_open(output);
-    let has_focused_fullscreen = if is_active_workspace {
+    let at_home = shell.at_home(output);
+    let has_focused_fullscreen = if at_home {
+        false
+    } else if is_active_workspace {
         let current_focus = seat.get_keyboard().unwrap().current_focus();
         matches!(current_focus, Some(KeyboardFocusTarget::Fullscreen(_)))
             || (current_focus.is_none()
@@ -234,8 +237,12 @@ fn render_input_order_internal<R: 'static>(
         focus_stack_is_valid_fullscreen && !overview_is_open
     };
     // A fullscreen window that is moved by a finger reveals what is below it.
-    let has_fullscreen =
-        fullscreen.is_some() && !overview_is_open && !shell.motion.moves_app(output);
+    let has_fullscreen = fullscreen.is_some()
+        && (focus_stack_is_valid_fullscreen || !workspace.floating_layer.covers_below())
+        && !overview_is_open
+        && !at_home
+        && !shell.motion.moves_app(output);
+    let covers_bottom_layer = has_focused_fullscreen && !shell.motion.moves_app(output);
 
     let (previous, current_offset) = match previous.as_ref() {
         Some((previous, previous_idx, start)) => {
@@ -359,7 +366,7 @@ fn render_input_order_internal<R: 'static>(
         })?;
     }
 
-    if !has_focused_fullscreen {
+    if !covers_bottom_layer {
         // bottom layer popups
         for (layer, popup, location) in layer_popups(output, Layer::Bottom, element_filter) {
             callback(Stage::LayerPopup {
@@ -448,7 +455,7 @@ fn render_input_order_internal<R: 'static>(
         }
     }
 
-    if !has_focused_fullscreen {
+    if !covers_bottom_layer {
         // bottom layer
         for (layer, mut location) in layer_surfaces(output, Layer::Bottom, element_filter) {
             location += current_offset.as_global();

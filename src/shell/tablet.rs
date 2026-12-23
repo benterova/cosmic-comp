@@ -142,14 +142,9 @@ fn has_fixed_size(window: &CosmicSurface) -> bool {
     min_size.is_some() && min_size == window.max_size_without_ssd()
 }
 
-/// Applications fill the screen if they can.
+/// Applications fill the screen if they can. The others are in its center.
 pub fn opens_maximized(window: &CosmicSurface) -> bool {
     mode() && is_app(window) && !has_fixed_size(window)
-}
-
-/// An application that cannot fill the screen is alone on it, nothing behind it is visible.
-pub fn is_alone(window: &CosmicSurface) -> bool {
-    mode() && is_app(window) && has_fixed_size(window)
 }
 
 /// Remember whether the user currently works with a finger or with a mouse or keyboard.

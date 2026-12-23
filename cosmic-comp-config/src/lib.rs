@@ -187,6 +187,9 @@ pub enum EdgeSwipeAction {
     /// If there is nothing, go back in the application. An arrow at the edge follows the finger.
     /// For the left and the right edge.
     Back,
+    /// Show the home screen, or all applications if it is already there. For the bottom edge in
+    /// tablet mode. Without a home screen this is the same as `AppLibrary`.
+    Home,
     /// Run a command
     Spawn(String),
 }

@@ -100,6 +100,7 @@ use crate::{
 pub mod element;
 pub mod focus;
 pub mod grabs;
+pub mod home;
 pub mod layout;
 pub mod motion;
 pub mod quick_switch;
@@ -320,6 +321,7 @@ pub struct Shell {
     pending_focus_overrides: Vec<PendingFocusOverride>,
     pub motion: Motion,
     pub use_order: UseOrder<CosmicSurface>,
+    home: home::Home,
 
     #[cfg(feature = "debug")]
     pub debug_active: bool,
@@ -1634,6 +1636,7 @@ impl Common {
                     state.capabilities.replace(tablet::capabilities());
                 });
             }
+            shell_ref.forget_home();
             shell_ref.arrange_for_tablet_mode(&self.event_loop_handle);
             // The title bar of maximized windows appears or disappears, which changes their size.
             // This also sends the configure events.
@@ -1798,6 +1801,7 @@ impl Shell {
             pending_focus_overrides: Vec::new(),
             motion: Motion::default(),
             use_order: UseOrder::default(),
+            home: home::Home::default(),
 
             #[cfg(feature = "debug")]
             debug_active: false,
@@ -3235,12 +3239,18 @@ impl Shell {
 
         if tablet::motion()
             && !should_be_minimized
+            // From the home screen it comes with the gesture's motion.
+            && !self.at_home(&workspace_output)
             && let Some(workspace) = self.space_for_mut(&mapped)
         {
             workspace.floating_layer.animate_open(&mapped);
         }
 
         let new_target = if should_be_minimized {
+            None
+        } else if self.at_home(&workspace_output) && !tablet::is_app(&window) {
+            // It belongs to an application the user has left and is there when they return.
+            self.append_focus_stack(mapped, &seat);
             None
         } else if (workspace_output == seat.active_output() && active_handle == workspace_handle)
             || should_be_sticky
@@ -3344,7 +3354,7 @@ impl Shell {
             let zone = layer_map_for_output(&workspace.output)
                 .window_zone()
                 .as_local();
-            if tablet::is_alone(&window) {
+            if tablet::mode() && tablet::is_app(&window) {
                 if workspace.floating_layer.mapped().any(|m| *m == mapped) {
                     workspace.floating_layer.map_centered_on(mapped, zone);
                 }

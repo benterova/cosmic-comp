@@ -226,7 +226,13 @@ impl Shell {
         };
 
         if let Some(target) = focus_target {
-            state.common.shell.write().append_focus_stack(target, seat);
+            let mut shell = state.common.shell.write();
+            let window = match &target {
+                FocusTarget::Window(mapped) => mapped.active_window(),
+                FocusTarget::Fullscreen(surface) => surface.clone(),
+            };
+            shell.append_focus_stack(target, seat);
+            shell.leave_home(&window);
         }
 
         update_focus_state(seat, target, state, serial, update_cursor);
@@ -349,6 +355,9 @@ impl Shell {
                 }
 
                 let output = seat.focused_or_active_output();
+                if self.at_home(&output) {
+                    return None;
+                }
                 let space = self.active_space(&output).unwrap();
                 let stack = space.focus_stack.get(seat);
                 stack.last().and_then(|target| match target {
@@ -688,7 +697,12 @@ impl Common {
                 let workspace = shell.active_space(&output).unwrap();
                 let focus_stack = workspace.focus_stack.get(seat);
 
-                if focus_stack.last().is_none() && shell.session_lock.is_none() {
+                let has_target = if shell.at_home(&output) {
+                    shell.home_focus(&output).is_some()
+                } else {
+                    focus_stack.last().is_some()
+                };
+                if !has_target && shell.session_lock.is_none() {
                     continue; // Focus is valid
                 } else {
                     trace!("No previous window, focus fixup");
@@ -782,6 +796,17 @@ fn focus_target_is_valid(
         };
     }
 
+    if shell.at_home(output)
+        && matches!(
+            target,
+            KeyboardFocusTarget::Element(_)
+                | KeyboardFocusTarget::Fullscreen(_)
+                | KeyboardFocusTarget::Group(_)
+        )
+    {
+        return false;
+    }
+
     match target {
         KeyboardFocusTarget::Element(mapped) => {
             if seat
@@ -858,6 +883,8 @@ fn update_focus_target(
             })
             .cloned()
             .map(KeyboardFocusTarget::from)
+    } else if shell.at_home(output) {
+        shell.home_focus(output)
     } else {
         let workspace = shell.active_space(output).unwrap();
 

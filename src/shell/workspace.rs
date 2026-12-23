@@ -900,6 +900,7 @@ impl Workspace {
             .or_else(|| self.tiling_layer.toplevel_element_under(location, seat))
             .or_else(|| {
                 if last_focused.is_none_or(|t| !matches!(t, FocusTarget::Fullscreen(_)))
+                    && !self.floating_layer.covers_below()
                     && let Some(fullscreen) = self.get_fullscreen(seat)
                 {
                     let geometry = self.fullscreen_geometry_for(fullscreen);
@@ -999,7 +1000,11 @@ impl Workspace {
                 self.tiling_layer
                     .toplevel_surface_under(location, overview, seat)
             })
-            .or_else(|| self.get_fullscreen(seat).and_then(check_fullscreen))
+            .or_else(|| {
+                self.get_fullscreen(seat)
+                    .filter(|_| !self.floating_layer.covers_below())
+                    .and_then(check_fullscreen)
+            })
             .map(|(m, p)| (m, p.to_global(&self.output)))
     }
 
@@ -1652,6 +1657,7 @@ impl Workspace {
         resize_indicator: Option<(ResizeMode, ResizeIndicator)>,
         indicator_thickness: u8,
         theme: &CosmicTheme,
+        alpha: f32,
         scanout_node: Option<DrmNode>,
         push: &mut dyn FnMut(WorkspaceRenderElement<R>),
     ) where
@@ -1662,6 +1668,7 @@ impl Workspace {
         CosmicStackRenderElement<R>: RenderElement<R>,
         WorkspaceRenderElement<R>: RenderElement<R>,
     {
+        let workspace_alpha = alpha;
         let output_scale = self.output.current_scale().fractional_scale();
         let zone = {
             let layer_map = layer_map_for_output(&self.output);
@@ -1710,6 +1717,7 @@ impl Workspace {
                     }
                     (None, None) => (fullscreen_geo, 1.0),
                 };
+                let alpha = alpha * workspace_alpha;
 
                 let render_loc = target_geo
                     .loc
@@ -1794,6 +1802,7 @@ impl Workspace {
                 OverviewMode::Active(_) => 0.6,
                 OverviewMode::None => 1.0,
             };
+            let alpha = alpha * workspace_alpha;
 
             self.floating_layer.render(
                 renderer,
@@ -1868,8 +1877,10 @@ impl Workspace {
             }
         }
 
-        for elem in fullscreen_elements {
-            push(elem);
+        if !self.floating_layer.covers_below() {
+            for elem in fullscreen_elements {
+                push(elem);
+            }
         }
     }
 

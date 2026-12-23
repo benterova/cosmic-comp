@@ -16,6 +16,7 @@ use crate::{
         CosmicSurface, SeatExt,
         element::gesture::{BackArrow, CloseLabel},
         focus::target::KeyboardFocusTarget,
+        home,
         motion::{CLIENT_TIMEOUT, Page, Snapshot, Style},
         tablet::{self, BAR_HEIGHT},
     },
@@ -126,6 +127,8 @@ enum Follows {
     Sheet,
     /// The application on screen, which gets out of the way
     App,
+    /// Nothing, because the home screen is there already
+    Home,
     /// The arrow at the left or the right edge
     Back,
     /// The application on screen and those beside it. With the finger at `start` the first one
@@ -148,6 +151,8 @@ struct Tracking {
     samples: VecDeque<(Instant, f64)>,
     /// Where the finger was when the hold timer started
     rest: f64,
+    /// The finger has rested, so letting go opens `bottom_hold`
+    rested: bool,
     close: Close,
     /// Whether there is an application that can be closed
     can_close: bool,
@@ -159,6 +164,7 @@ impl Tracking {
             follows,
             samples: VecDeque::new(),
             rest: f64::MIN,
+            rested: false,
             close: Close::No,
             can_close: false,
         }
@@ -233,6 +239,8 @@ const KEEP_DISTANCE: f64 = 0.62;
 const CLOSE_DELAY: Duration = Duration::from_millis(150);
 /// Going down this fast when the finger is lifted takes it back, in output heights per second.
 const THROW_BACK: f64 = -1.0;
+/// Once it has rested, only a finger this fast does something else than open `bottom_hold`.
+const THROW_ON: f64 = 1.0;
 /// How long to wait for a client to close its window
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(1200);
 const CLOSE_POLL: Duration = Duration::from_millis(40);
@@ -334,6 +342,14 @@ fn page(shell: &Shell, window: &CosmicSurface, output: &Output, side: i32) -> Op
 }
 
 impl State {
+    /// What a swipe from `edge` does on `output`.
+    fn edge_swipe_action(&self, edge: Edge, output: &Output) -> EdgeSwipeAction {
+        match edge.action(&self.common.config.cosmic_conf.touch_edge_swipes) {
+            EdgeSwipeAction::Home if !home::exists(output) => EdgeSwipeAction::AppLibrary,
+            action => action.clone(),
+        }
+    }
+
     /// Offer a new touch to the edge swipe detection. Returns `true` if it is held back.
     pub fn edge_swipe_down(
         &mut self,
@@ -343,6 +359,7 @@ impl State {
         slot: TouchSlot,
         time: InputTime,
     ) -> bool {
+        self.common.shell.write().finger_at(position);
         if self.common.edge_swipe.is_some() {
             // A second finger makes this a multi-touch gesture, which belongs to the client.
             self.edge_swipe_replay(time);
@@ -458,9 +475,15 @@ impl State {
                 if tracks {
                     let shell = self.common.shell.read();
                     let output = &swipe.output;
+                    let goes_home = self.common.config.cosmic_conf.touch_edge_swipes.bottom
+                        == EdgeSwipeAction::Home
+                        && home::exists(output);
                     swipe.tracking = Some(match edge {
                         Edge::Top => Tracking::new(Follows::Sheet),
                         Edge::Left | Edge::Right => Tracking::new(Follows::Back),
+                        _ if goes_home && shell.shows_home(output, &seat) => {
+                            Tracking::new(Follows::Home)
+                        }
                         _ => Tracking {
                             can_close: shell
                                 .active_space(output)
@@ -475,9 +498,7 @@ impl State {
                         return true;
                     }
                 }
-                let action = edge
-                    .action(&self.common.config.cosmic_conf.touch_edge_swipes)
-                    .clone();
+                let action = self.edge_swipe_action(edge, &seat.active_output());
                 self.run_edge_swipe_action(action, &seat, time);
             }
         }
@@ -547,7 +568,9 @@ impl State {
             Edge::Bottom => {
                 matches!(
                     self.common.config.cosmic_conf.touch_edge_swipes.bottom,
-                    EdgeSwipeAction::AppLibrary | EdgeSwipeAction::WorkspaceOverview
+                    EdgeSwipeAction::AppLibrary
+                        | EdgeSwipeAction::WorkspaceOverview
+                        | EdgeSwipeAction::Home
                 ) && shell.motion.can_move_app(output)
             }
             Edge::Left | Edge::Right => false,
@@ -724,7 +747,12 @@ impl State {
         if swipe.edge == Edge::Top {
             shell.motion.pull(&swipe.output, tracking.distance());
         } else {
-            shell.motion.move_app(&swipe.output, tracking.distance());
+            if tracking.follows == Follows::App {
+                let aside = swipe.last.x - swipe.start.x;
+                shell
+                    .motion
+                    .move_app(&swipe.output, tracking.distance(), aside);
+            }
             let close = match tracking.can_close {
                 true => tracking.close.moved(tracking.distance()),
                 false => Close::No,
@@ -755,7 +783,11 @@ impl State {
                         .ok();
                 }
             }
-            if holds && close == Close::No && (distance - tracking.rest).abs() > REST_JITTER {
+            if holds
+                && !tracking.rested
+                && close == Close::No
+                && (distance - tracking.rest).abs() > REST_JITTER
+            {
                 tracking.rest = distance;
                 if let Some(token) = swipe.hold_timer.take() {
                     self.common.event_loop_handle.remove(token);
@@ -787,8 +819,28 @@ impl State {
         if !far_enough {
             return;
         }
+        let (seat, output) = (swipe.seat.clone(), swipe.output.clone());
+        if let Some(tracking) = swipe.tracking.as_mut()
+            && tracking.follows == Follows::App
+        {
+            // The finger stays in control. What is used before the application shows up beside it,
+            // to tell that letting go opens the overview now.
+            tracking.rested = true;
+            let mut shell = self.common.shell.write();
+            let (older, _) = shell.quick_switch_neighbours(&output, &seat);
+            if let Some(page) = older.and_then(|window| page(&shell, &window, &output, -1)) {
+                shell.motion.show_beside(page);
+            }
+            drop(shell);
+            self.backend.vibrate(TICK);
+            self.backend.schedule_render(&output);
+            return;
+        }
         swipe.tracking = None;
-        let seat = swipe.seat.clone();
+        self.edge_swipe_overview(&seat);
+    }
+
+    fn edge_swipe_overview(&mut self, seat: &Seat<State>) {
         let action = self
             .common
             .config
@@ -796,8 +848,7 @@ impl State {
             .touch_edge_swipes
             .bottom_hold
             .clone();
-        self.edge_swipe_app_leaves(0.0);
-        self.run_edge_swipe_action(action, &seat, InputTime::now());
+        self.run_edge_swipe_action(action, seat, InputTime::now());
     }
 
     /// The application is up there long enough: letting go closes it now.
@@ -875,14 +926,12 @@ impl State {
                 TimeoutAction::Drop
             },
         );
-        let action = self
-            .common
-            .config
-            .cosmic_conf
-            .touch_edge_swipes
-            .bottom
-            .clone();
-        self.run_edge_swipe_action(action, seat, InputTime::now());
+        let action = self.edge_swipe_action(Edge::Bottom, output);
+        if action == EdgeSwipeAction::Home {
+            self.go_home(seat, output, 0.0);
+        } else {
+            self.run_edge_swipe_action(action, seat, InputTime::now());
+        }
         self.backend.schedule_render(output);
     }
 
@@ -942,10 +991,21 @@ impl State {
             return;
         }
 
+        if tracking.rested && !cancelled && velocity.abs() < THROW_ON {
+            self.edge_swipe_app_leaves(velocity);
+            self.edge_swipe_overview(&seat);
+            self.backend.schedule_render(&output);
+            return;
+        }
+
+        let action = self.edge_swipe_action(edge, &output);
         let run = if edge == Edge::Top {
             let mut shell = self.common.shell.write();
             // The action has already run, a second time closes what it has opened.
             shell.motion.end_pull(through, velocity) && !through
+        } else if through && action == EdgeSwipeAction::Home {
+            self.go_home(&seat, &output, velocity);
+            false
         } else if through {
             self.edge_swipe_app_leaves(velocity);
             true
@@ -958,9 +1018,6 @@ impl State {
             false
         };
         if run {
-            let action = edge
-                .action(&self.common.config.cosmic_conf.touch_edge_swipes)
-                .clone();
             self.run_edge_swipe_action(action, &seat, time);
         }
         self.backend.schedule_render(&output);
@@ -1029,6 +1086,41 @@ impl State {
         touch.frame(self);
     }
 
+    /// Show the home screen. If it is there already, show all applications on it. The windows leave
+    /// with `velocity`, in output heights per second.
+    fn go_home(&mut self, seat: &Seat<State>, output: &Output, velocity: f64) {
+        let covers = [
+            (Style::Grow, EdgeSwipeAction::AppLibrary),
+            (Style::Shrink, EdgeSwipeAction::WorkspaceOverview),
+        ];
+        let shell = self.common.shell.read();
+        let covered = covers
+            .into_iter()
+            .find(|(style, _)| shell.motion.has_layer(output, &[*style]))
+            .map(|(_, action)| action);
+        let is_there = shell.shows_home(output, seat);
+        drop(shell);
+        if is_there && covered.is_none() && !self.common.shell.read().motion.closes_app(output) {
+            let action = EdgeSwipeAction::Spawn(home::SHOW_APPS.into());
+            self.run_edge_swipe_action(action, seat, InputTime::now());
+            return;
+        }
+
+        let mut shell = self.common.shell.write();
+        shell.hide_windows(output);
+        if tablet::motion() && covered.is_none() {
+            shell.motion.send_app_home(output, velocity);
+        }
+        let focus = shell.home_focus(output);
+        drop(shell);
+        if let Some(action) = covered {
+            // This closes it.
+            self.run_edge_swipe_action(action, seat, InputTime::now());
+        }
+        Shell::set_focus(self, focus.as_ref(), seat, None, false);
+        self.backend.schedule_render(output);
+    }
+
     pub(super) fn run_edge_swipe_action(
         &mut self,
         action: EdgeSwipeAction,
@@ -1044,6 +1136,10 @@ impl State {
             EdgeSwipeAction::NextWorkspace => Action::NextWorkspace,
             EdgeSwipeAction::PreviousWorkspace => Action::PreviousWorkspace,
             EdgeSwipeAction::CloseWindow => Action::Close,
+            EdgeSwipeAction::Home => {
+                self.go_home(seat, &seat.active_output(), 0.0);
+                return;
+            }
             EdgeSwipeAction::Back => {
                 self.go_back(seat, time);
                 return;

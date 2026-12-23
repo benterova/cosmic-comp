@@ -822,16 +822,25 @@ impl FloatingLayout {
         self.space.element_geometry(elem).map(RectExt::as_local)
     }
 
-    /// What is on screen, from top to bottom. In tablet mode an application that does not fill the
-    /// screen hides everything below it.
+    /// The application on top, if nothing below it may show: in tablet mode it has the screen for
+    /// itself, whether it fills it or not. Only while it opens the last one is still there.
+    fn top_app(&self) -> Option<&CosmicMapped> {
+        if !tablet::mode() {
+            return None;
+        }
+        self.mapped()
+            .find(|mapped| tablet::is_app(&mapped.active_window()))
+            .filter(|mapped| !matches!(self.animations.get(*mapped), Some(Animation::Open(_))))
+    }
+
+    /// Whether what is below this layer is hidden.
+    pub fn covers_below(&self) -> bool {
+        self.top_app().is_some()
+    }
+
+    /// What is on screen, from top to bottom.
     fn visible(&self) -> impl Iterator<Item = &CosmicMapped> {
-        let top_app = tablet::mode()
-            .then(|| {
-                self.mapped()
-                    .find(|mapped| tablet::is_app(&mapped.active_window()))
-            })
-            .flatten()
-            .filter(|mapped| tablet::is_alone(&mapped.active_window()));
+        let top_app = self.top_app();
         let mut hidden = false;
         self.mapped().take_while(move |mapped| {
             let is_visible = !hidden;

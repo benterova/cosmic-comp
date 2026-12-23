@@ -912,7 +912,9 @@ where
                     let geometry = layer_map_for_output(output).placed_layer_geometry(&layer);
                     geometry
                         .and_then(|geometry| {
-                            shell.motion.layer_placement(&layer, geometry, frame_time)
+                            shell
+                                .motion
+                                .layer_placement(&layer, output, geometry, frame_time)
                         })
                         .unwrap_or(Placement::REST)
                 };
@@ -971,7 +973,7 @@ where
                 let geometry = geometry.to_local(output).as_logical();
                 let placement = shell
                     .motion
-                    .layer_placement(&layer, geometry, frame_time)
+                    .layer_placement(&layer, output, geometry, frame_time)
                     .unwrap_or(Placement::REST);
                 let offset: Point<i32, Physical> =
                     placement.offset.to_physical_precise_round(scale);
@@ -1137,6 +1139,7 @@ where
                     },
                 );
             }
+            Stage::WorkspacePopups { .. } if shell.hides_windows(output) => {}
             Stage::WorkspacePopups { workspace, offset } => {
                 workspace.render_popups(
                     renderer,
@@ -1195,16 +1198,21 @@ where
                             }
                         };
                         if let Some(snapshot) = &page.snapshot {
-                            for elem in snapshot.elements(renderer, page.location, scale, 1.0) {
+                            for elem in
+                                snapshot.elements(renderer, page.location, scale, placement.alpha)
+                            {
                                 push(elem.into());
                             }
                         }
                         if page.fills_zone
-                            && let Some(elem) = bar.strip(renderer, 6 + idx, 1.0)
+                            && let Some(elem) = bar.strip(renderer, 6 + idx, placement.alpha)
                         {
                             push(elem.into());
                         }
                     }
+                }
+                if shell.hides_windows(output) {
+                    return ControlFlow::Continue(());
                 }
                 // The strip below the windows is a part of them.
                 let slot = (workspace.handle != current.0) as usize;
@@ -1214,7 +1222,7 @@ where
                 );
                 if !fullscreen_on_top
                     && let Some(alpha) = workspace.floating_layer.maximized_openness()
-                    && let Some(elem) = bar.strip(renderer, slot, alpha)
+                    && let Some(elem) = bar.strip(renderer, slot, alpha * app.alpha)
                     && let Some(elem) = place(elem.into(), &app)
                 {
                     elements.push(CosmicElement::Workspace(
@@ -1233,6 +1241,7 @@ where
                     resize_indicator.clone(),
                     active_hint,
                     theme.cosmic(),
+                    app.alpha,
                     scanout_node,
                     &mut |elem| {
                         if let Some(elem) = place(elem, &app) {

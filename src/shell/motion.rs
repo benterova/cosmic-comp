@@ -12,7 +12,7 @@ use crate::{
     },
     shell::{
         element::gesture::{BackArrow, CloseLabel},
-        tablet,
+        home, tablet,
     },
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::protocols::workspace::WorkspaceHandle,
@@ -149,6 +149,20 @@ impl Placement {
         scale: 1.0,
         alpha: 1.0,
     };
+
+    /// On the way to `other`, which is reached with a `progress` of 1. Both have the same center.
+    fn towards(&self, other: &Placement, progress: f64) -> Placement {
+        let mix = |from: f64, to: f64| from + (to - from) * progress;
+        Placement {
+            offset: Point::new(
+                mix(self.offset.x, other.offset.x),
+                mix(self.offset.y, other.offset.y),
+            ),
+            center: other.center,
+            scale: mix(self.scale, other.scale).max(0.01),
+            alpha: mix(self.alpha as f64, other.alpha as f64).clamp(0.0, 1.0) as f32,
+        }
+    }
 
     /// Point that stays in place if everything is scaled around it by `scale * zoom`. It combines
     /// this scaling with a zoom of the whole output around `focal_point` into one operation.
@@ -414,12 +428,20 @@ enum Phase {
 struct AppMotion {
     output: Output,
     phase: AppPhase,
+    /// How far it is beside its place. After the finger is gone the glide leads back from there.
+    aside: (f64, Option<Glide>),
+    /// Where it was when the finger took it out of another motion, and how far it has caught up
+    caught: Option<(Placement, Glide)>,
     /// Whether letting go closes it: 1 when it does
     armed: Glide,
     /// Made when the application gets near the place where it is closed
     label: Option<CloseLabel>,
     /// Its last frame, once its window is gone
     picture: Option<Page>,
+    /// The home screen is next, nothing has to cover the picture
+    goes_home: bool,
+    /// The application used before, which shows up beside it when the finger rests
+    beside: Option<(Page, Glide)>,
 }
 
 /// All values are the distance from the bottom edge, as a part of the output height.
@@ -432,25 +454,93 @@ enum AppPhase {
     /// Flies off the output, and waits there for the client to close it. The first value is the
     /// distance, the second one goes from 0 to 1.
     Closing(f64, Glide),
+    /// Gives way to the home screen, from where the finger has left it
+    GoingHome(Placement, Glide),
+    /// Comes back from the home screen, from the place that was touched
+    Coming(Placement, Glide),
 }
 
+/// What is left of the application when it is gone from the home screen
+const HOME_SCALE: f64 = 0.3;
+/// The size at which an application starts to grow, and how visible it is
+const COMING_SCALE: f64 = 0.18;
+
 impl AppMotion {
+    fn new(output: &Output, phase: AppPhase) -> Self {
+        AppMotion {
+            output: output.clone(),
+            phase,
+            aside: (0.0, None),
+            caught: None,
+            armed: Glide::new(0.0, 0.0, 0.0, Instant::now()),
+            label: None,
+            picture: None,
+            goes_home: false,
+            beside: None,
+        }
+    }
+
     fn value(&self, now: Instant) -> f64 {
         match self.phase {
             AppPhase::Following(value) => value,
             AppPhase::Leaving(glide) | AppPhase::Returning(glide) => glide.value(now),
             AppPhase::Closing(distance, _) => distance,
+            AppPhase::GoingHome(..) => 0.45,
+            AppPhase::Coming(..) => 0.0,
         }
     }
 
     fn placement(&self, now: Instant) -> Placement {
         let size = self.output.geometry().size.as_logical();
         let mut placement = app_placement(size, self.value(now));
+        match self.phase {
+            AppPhase::GoingHome(from, glide) => {
+                let away = Placement {
+                    offset: Point::new(0.0, -0.08 * size.h as f64),
+                    scale: HOME_SCALE,
+                    alpha: 0.0,
+                    ..placement
+                };
+                return from.towards(&away, glide.value(now));
+            }
+            AppPhase::Coming(from, glide) => {
+                let progress = glide.value(now);
+                return Placement {
+                    // It is there before it is large.
+                    alpha: (progress * 3.0).clamp(0.0, 1.0) as f32,
+                    ..from.towards(&placement, progress)
+                };
+            }
+            _ => {}
+        }
         placement.scale *= 1.0 - ARMED_SHRINK * self.armed.value(now);
+        let (aside, back) = self.aside;
+        placement.offset.x += back.map_or(aside, |glide| glide.value(now));
         if let AppPhase::Closing(_, glide) = self.phase {
             placement.offset.y -= glide.value(now) * size.h as f64;
         }
-        placement
+        match &self.caught {
+            Some((from, glide)) if !glide.done(now) => from.towards(&placement, glide.value(now)),
+            _ => placement,
+        }
+    }
+
+    /// Whether it moves without the finger.
+    fn glides(&self, now: Instant) -> bool {
+        let phase = match self.phase {
+            AppPhase::Following(_) => false,
+            AppPhase::Leaving(glide)
+            | AppPhase::Returning(glide)
+            | AppPhase::Closing(_, glide)
+            | AppPhase::GoingHome(_, glide)
+            | AppPhase::Coming(_, glide) => !glide.done(now),
+        };
+        let runs = |glide: Option<Glide>| glide.is_some_and(|glide| !glide.done(now));
+        phase
+            || !self.armed.done(now)
+            || runs(self.aside.1)
+            || runs(self.caught.map(|(_, glide)| glide))
+            || runs(self.beside.as_ref().map(|(_, glide)| *glide))
     }
 }
 
@@ -650,13 +740,7 @@ impl Motion {
                 Phase::Waiting => false,
                 Phase::Following(glide) | Phase::Moving(glide) => !glide.done(now),
             })
-            || self.app.as_ref().is_some_and(|app| match app.phase {
-                AppPhase::Following(_) => false,
-                AppPhase::Leaving(glide)
-                | AppPhase::Returning(glide)
-                | AppPhase::Closing(_, glide) => !glide.done(now),
-            })
-            || self.app.as_ref().is_some_and(|app| !app.armed.done(now))
+            || self.app.as_ref().is_some_and(|app| app.glides(now))
             || self.back.as_ref().is_some_and(|back| {
                 !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
             })
@@ -691,8 +775,11 @@ impl Motion {
         if let Some(app) = &self.app {
             let done = match app.phase {
                 AppPhase::Following(_) => false,
+                AppPhase::Closing(_, glide) if app.goes_home => glide.done(now),
                 AppPhase::Leaving(_) | AppPhase::Closing(..) => self.is_covered(&app.output),
-                AppPhase::Returning(glide) => glide.done(now),
+                AppPhase::Returning(glide)
+                | AppPhase::GoingHome(_, glide)
+                | AppPhase::Coming(_, glide) => glide.done(now),
             };
             if done {
                 self.app = None;
@@ -953,24 +1040,82 @@ impl Motion {
     }
 
     /// The finger that moves the application is `distance` above the bottom edge, as a part of the
-    /// output height.
-    pub fn move_app(&mut self, output: &Output, distance: f64) {
+    /// output height, and `aside` to the right of where it started.
+    pub fn move_app(&mut self, output: &Output, distance: f64, aside: f64) {
         self.slide = None;
-        match self.app.as_mut().filter(|app| app.output == *output) {
-            Some(app) => {
-                app.phase = AppPhase::Following(distance);
-                app.picture = None;
-            }
-            None => {
-                self.app = Some(AppMotion {
-                    output: output.clone(),
-                    phase: AppPhase::Following(distance),
-                    armed: Glide::new(0.0, 0.0, 0.0, Instant::now()),
-                    label: None,
-                    picture: None,
-                })
-            }
+        // Close to its place it would only wobble.
+        let aside = aside * (distance / 0.15).min(1.0);
+        let now = Instant::now();
+        let app = self.app.take().filter(|app| app.output == *output);
+        let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
+        if !matches!(app.phase, AppPhase::Following(_)) {
+            app.caught = Some((app.placement(now), Glide::new(0.0, 1.0, 0.0, now)));
         }
+        app.phase = AppPhase::Following(distance);
+        app.aside = (aside, None);
+        app.picture = None;
+        self.app = Some(app);
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The finger rests: show another application beside the one on screen.
+    pub fn show_beside(&mut self, page: Page) {
+        if let Some(app) = self.app.as_mut().filter(|app| app.beside.is_none()) {
+            app.beside = Some((page, Glide::new(0.0, 1.0, 0.0, Instant::now())));
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The windows give way to the home screen. `velocity` is in output heights per second.
+    pub fn send_app_home(&mut self, output: &Output, velocity: f64) {
+        let now = Instant::now();
+        let app = self.app.take().filter(|app| app.output == *output);
+        let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
+        app.phase = match app.phase {
+            // It is already gone, or its last frame flies off.
+            AppPhase::GoingHome(..) => app.phase,
+            AppPhase::Closing(distance, glide) if app.picture.is_some() => {
+                app.goes_home = true;
+                AppPhase::Closing(distance, glide)
+            }
+            _ => {
+                let glide = Glide::new(0.0, 1.0, velocity.clamp(0.0, 4.0), now);
+                AppPhase::GoingHome(app.placement(now), glide)
+            }
+        };
+        app.caught = None;
+        self.app = Some(app);
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The windows come back from the home screen. They grow from the point `from` on the output.
+    pub fn bring_app(&mut self, output: &Output, from: Option<Point<f64, Logical>>) {
+        let slides = self
+            .slide
+            .as_ref()
+            .is_some_and(|slide| slide.output == *output);
+        if slides || !self.can_move_app(output) {
+            // They come with the finger, or appear from below the overview.
+            self.app = None;
+            self.dirty.store(true, Ordering::SeqCst);
+            return;
+        }
+        let now = Instant::now();
+        let leaving = self
+            .app
+            .as_ref()
+            .filter(|app| app.output == *output && matches!(app.phase, AppPhase::GoingHome(..)));
+        let start = leaving.map(|app| app.placement(now)).unwrap_or_else(|| {
+            let rest = app_placement(output.geometry().size.as_logical(), 0.0);
+            Placement {
+                offset: from.map_or(Point::default(), |from| from - rest.center),
+                scale: COMING_SCALE,
+                alpha: 0.0,
+                ..rest
+            }
+        });
+        let phase = AppPhase::Coming(start, Glide::new(0.0, 1.0, 0.0, now));
+        self.app = Some(AppMotion::new(output, phase));
         self.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -1031,6 +1176,10 @@ impl Motion {
         if let Some(app) = self.app.as_mut() {
             let from = app.value(now);
             app.picture = None;
+            app.aside.1 = Some(Glide::new(app.aside.0, 0.0, 0.0, now));
+            if !leave && let Some((_, glide)) = app.beside.as_mut() {
+                *glide = Glide::new(glide.value(now), 0.0, 0.0, now);
+            }
             app.phase = if let AppPhase::Closing(_, glide) = app.phase
                 && !leave
             {
@@ -1115,6 +1264,19 @@ impl Motion {
             .as_ref()
             .filter(|app| app.output == *output)
             .and_then(|app| Some((app.picture.as_ref()?, app.placement(now))));
+        let beside = self
+            .app
+            .as_ref()
+            .filter(|app| app.output == *output)
+            .and_then(|app| {
+                let (page, glide) = app.beside.as_ref()?;
+                let mut placement = app.placement(now);
+                // It comes in from outside.
+                let away = (1.0 - glide.value(now)) * 0.3 * size.w as f64;
+                placement.offset.x += page.side as f64
+                    * (size.w as f64 * placement.scale + PAGE_GAP * placement.scale + away);
+                Some((page, placement))
+            });
         self.slide
             .as_ref()
             .filter(|slide| slide.output == *output)
@@ -1130,6 +1292,7 @@ impl Motion {
                 })
             })
             .chain(closed)
+            .chain(beside)
     }
 
     /// Where to draw the windows on `output` while a finger moves them.
@@ -1145,6 +1308,11 @@ impl Motion {
             placement.offset.y -= output.geometry().size.h as f64;
         }
         Some(placement)
+    }
+
+    /// Whether the windows are on screen although the home screen is next.
+    pub fn carries_app(&self, output: &Output) -> bool {
+        self.app.as_ref().is_some_and(|app| app.output == *output)
     }
 
     pub fn moves_app(&self, output: &Output) -> bool {
@@ -1234,9 +1402,15 @@ impl Motion {
     pub fn layer_placement(
         &self,
         layer: &LayerSurface,
+        output: &Output,
         geometry: Rectangle<i32, Logical>,
         now: Instant,
     ) -> Option<Placement> {
+        if layer.namespace() == home::NAMESPACE {
+            // The overview is transparent, and two sets of applications would be hard to read.
+            let overview = self.overview_openness(output, now);
+            return (overview > 0.0).then(|| Style::Grow.placement(geometry, 1.0 - overview));
+        }
         let motion = self.layers.iter().find(|motion| motion.layer == *layer)?;
         let (openness, _) = self.openness(motion, now);
         Some(motion.style.placement(geometry, openness))
@@ -1259,6 +1433,20 @@ impl Motion {
                     .placement(closing.geometry, closing.glide.value(now));
                 (&closing.snapshot, closing.location, placement)
             })
+    }
+
+    /// How far the workspace overview is in place.
+    fn overview_openness(&self, output: &Output, now: Instant) -> f64 {
+        let is_overview = |style: Style, on: &Output| style == Style::Shrink && on == output;
+        if let Some(motion) = (self.layers.iter()).find(|m| is_overview(m.style, &m.output)) {
+            self.openness(motion, now).0
+        } else if self.has_layer(output, &[Style::Shrink]) {
+            1.0
+        } else {
+            (self.closing.iter())
+                .find(|closing| is_overview(closing.style, &closing.output))
+                .map_or(0.0, |closing| closing.glide.value(now))
+        }
     }
 
     /// While the workspace overview comes in, the windows below it still have to be drawn.
