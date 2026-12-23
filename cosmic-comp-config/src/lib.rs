@@ -183,6 +183,10 @@ pub enum EdgeSwipeAction {
     NextWorkspace,
     PreviousWorkspace,
     CloseWindow,
+    /// Close what is on top: a menu, the on-screen keyboard, the application library or the like.
+    /// If there is nothing, go back in the application. An arrow at the edge follows the finger.
+    /// For the left and the right edge.
+    Back,
     /// Run a command
     Spawn(String),
 }

@@ -10,7 +10,10 @@ use crate::{
         animations::spring::{Spring, SpringParams},
         element::AsGlowRenderer,
     },
-    shell::{element::close_label::CloseLabel, tablet},
+    shell::{
+        element::gesture::{BackArrow, CloseLabel},
+        tablet,
+    },
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::protocols::workspace::WorkspaceHandle,
 };
@@ -480,6 +483,35 @@ fn app_placement(output_size: Size<i32, Logical>, distance: f64) -> Placement {
     }
 }
 
+/// The arrow at the edge while the user swipes to go back
+#[derive(Debug)]
+struct BackMotion {
+    output: Output,
+    from_right: bool,
+    /// Relative to the output
+    y: f64,
+    /// Distance of its center from the edge while a finger pulls it
+    inset: f64,
+    leaving: Option<Glide>,
+    /// Whether letting go goes back: 1 when it does
+    armed: Glide,
+    arrow: BackArrow,
+}
+
+/// The center of the arrow is as far outside when nothing of it is visible.
+const ARROW_HIDDEN: f64 = -30.0;
+/// The arrow stops following the finger slowly after this distance from the edge.
+const ARROW_INSET: f64 = 34.0;
+
+/// Where the center of the arrow is if the finger has made `progress` of the way to go back.
+fn arrow_inset(progress: f64) -> f64 {
+    let progress = progress.max(0.0);
+    let beyond = (progress - 1.0).max(0.0);
+    ARROW_HIDDEN
+        + (ARROW_INSET - ARROW_HIDDEN) * progress.min(1.0)
+        + 24.0 * (1.0 - (-0.5 * beyond).exp())
+}
+
 /// The applications beside the one on screen, while the user goes from one to the other.
 #[derive(Debug)]
 struct Slide {
@@ -592,6 +624,7 @@ pub struct Motion {
     pull: Option<(Output, f64)>,
     app: Option<AppMotion>,
     slide: Option<Slide>,
+    back: Option<BackMotion>,
     /// One more frame is needed to show the final state
     dirty: AtomicBool,
     stats: Mutex<Option<Stats>>,
@@ -604,6 +637,7 @@ impl Motion {
         self.pull = None;
         self.app = None;
         self.slide = None;
+        self.back = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -623,6 +657,9 @@ impl Motion {
                 | AppPhase::Closing(_, glide) => !glide.done(now),
             })
             || self.app.as_ref().is_some_and(|app| !app.armed.done(now))
+            || self.back.as_ref().is_some_and(|back| {
+                !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
+            })
             || self.slide.as_ref().is_some_and(|slide| match slide.phase {
                 SlidePhase::Following(_) => false,
                 SlidePhase::Settling(glide) => !glide.done(now),
@@ -668,6 +705,14 @@ impl Motion {
             self.slide = None;
             arrived = true;
         }
+        if self
+            .back
+            .as_ref()
+            .is_some_and(|back| back.leaving.is_some_and(|glide| glide.done(now)))
+        {
+            self.back = None;
+            arrived = true;
+        }
         if arrived {
             self.dirty.store(true, Ordering::SeqCst);
         }
@@ -675,6 +720,7 @@ impl Motion {
             && self.closing.is_empty()
             && self.app.is_none()
             && self.slide.is_none()
+            && self.back.is_none()
             && let Some(stats) = self.stats.lock().unwrap().take()
         {
             info!(
@@ -694,6 +740,7 @@ impl Motion {
         if self.closing.is_empty()
             && self.app.is_none()
             && self.slide.is_none()
+            && self.back.is_none()
             && !self.layers.iter().any(moves)
         {
             return;
@@ -825,6 +872,79 @@ impl Motion {
         self.pull = None;
         self.dirty.store(true, Ordering::SeqCst);
         followed.is_some()
+    }
+
+    /// A finger from the left or right edge is at `y` and has made `progress` of the way after which
+    /// letting go goes back. `armed` says whether it does now.
+    pub fn pull_back(
+        &mut self,
+        output: &Output,
+        from_right: bool,
+        y: f64,
+        progress: f64,
+        armed: bool,
+        arrow: impl FnOnce() -> BackArrow,
+    ) {
+        let now = Instant::now();
+        let height = output.geometry().size.h as f64;
+        let y = y.clamp(40.0, (height - 40.0).max(40.0));
+        let back = match self
+            .back
+            .take()
+            .filter(|back| back.output == *output && back.from_right == from_right)
+        {
+            Some(back) => back,
+            None => BackMotion {
+                output: output.clone(),
+                from_right,
+                y,
+                inset: ARROW_HIDDEN,
+                leaving: None,
+                armed: Glide::new(0.0, 0.0, 0.0, now),
+                arrow: arrow(),
+            },
+        };
+        let target = if armed { 1.0 } else { 0.0 };
+        let glide = if back.armed.target() == target {
+            back.armed
+        } else {
+            let (from, velocity) = (back.armed.value(now), back.armed.velocity(now));
+            Glide::new(from, target, velocity, now)
+        };
+        self.back = Some(BackMotion {
+            y,
+            inset: arrow_inset(progress),
+            leaving: None,
+            armed: glide,
+            ..back
+        });
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The finger is gone, and the arrow leaves.
+    pub fn release_back(&mut self) {
+        if let Some(back) = self.back.as_mut() {
+            let glide = Glide::new(back.inset, ARROW_HIDDEN, 0.0, Instant::now());
+            back.leaving = Some(glide);
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The arrow at the edge, its center, and how much it says that letting go goes back.
+    pub fn back_arrow(
+        &self,
+        output: &Output,
+        now: Instant,
+    ) -> Option<(&BackArrow, Point<f64, Logical>, f32)> {
+        let back = self.back.as_ref().filter(|back| back.output == *output)?;
+        let inset = back.leaving.map_or(back.inset, |glide| glide.value(now));
+        let x = if back.from_right {
+            output.geometry().size.w as f64 - inset
+        } else {
+            inset
+        };
+        let armed = back.armed.value(now).clamp(0.0, 1.0);
+        Some((&back.arrow, Point::new(x, back.y), armed as f32))
     }
 
     /// Whether the application on screen can follow a finger from the bottom edge.

@@ -55,7 +55,7 @@ pub mod stack;
 pub use self::stack::CosmicStack;
 pub mod window;
 pub use self::window::CosmicWindow;
-pub mod close_label;
+pub mod gesture;
 pub mod resize_indicator;
 pub mod stack_hover;
 pub mod swap_indicator;

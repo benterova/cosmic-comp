@@ -94,6 +94,7 @@ use std::{
 };
 
 pub mod actions;
+pub mod back;
 pub mod edge_swipe;
 pub mod gestures;
 pub mod tablet_emu;
