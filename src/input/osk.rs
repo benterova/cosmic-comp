@@ -29,6 +29,9 @@
 //! - the client does not tell where the cursor is, and the field became active right after the tap or stays active, or
 //! - it is the second tap on the same place. That is for clients that report a wrong place.
 //!
+//! In a field with one line that was active before, the line of the cursor when the finger is lifted counts: the tap may move
+//! the field, for example when it closes a bar above a page.
+//!
 //! If a tap misses the active field, the client is made to enter it again, and with that to tell where the
 //! cursor is now.
 //!
@@ -93,6 +96,9 @@ const TAP_AGAIN: Duration = Duration::from_millis(3000);
 const SAME_PLACE: f64 = 48.0;
 /// The field is higher than the cursor in it.
 const FIELD_MARGIN: f64 = 20.0;
+/// The same for a field that became active right after the tap. The tap was the reason then, also when it landed a little beside
+/// the field: browsers give such a tap to the nearest field.
+const NEW_FIELD_MARGIN: f64 = 44.0;
 /// For clients that tell only where the cursor starts
 const LINE_HEIGHT: i32 = 20;
 
@@ -131,6 +137,9 @@ struct Tap<C> {
     again: bool,
     /// The client was asked where the cursor is
     asked: bool,
+    /// Where the cursor was when the finger was lifted, as long as the field stays active. What the tap does may move the field to the
+    /// place of the tap, for example when it closes a bar above a page.
+    before: Option<Cursor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +187,9 @@ enum Cursor {
     /// The first and last line that it may be on, in the coordinates of the output. There are two if it is not clear what
     /// the client has measured it from.
     Lines(Vec<(f64, f64)>),
+    /// The same from a client that leaves the field when the user goes to another one. As long as the field stays active,
+    /// the line moves only because the application moves the field.
+    OwnLines(Vec<(f64, f64)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +262,7 @@ impl<C: Clone + PartialEq, S: Clone + PartialEq> Policy<C, S> {
             lifted: None,
             again,
             asked: false,
+            before: None,
         });
     }
 
@@ -261,8 +274,15 @@ impl<C: Clone + PartialEq, S: Clone + PartialEq> Policy<C, S> {
     }
 
     fn finger_lifted(&mut self, now: Instant) {
+        let before = self
+            .field
+            .as_ref()
+            .filter(|field| field.lines == Lines::One)
+            .map(|field| field.cursor.clone())
+            .filter(|cursor| matches!(cursor, Cursor::OwnLines(_)));
         if let Some(tap) = self.tap.as_mut().filter(|tap| tap.lifted.is_none()) {
             tap.lifted = Some(now);
+            tap.before = before;
             self.last_tap = Some((tap.at, now));
         }
     }
@@ -316,6 +336,9 @@ impl<C: Clone + PartialEq, S: Clone + PartialEq> Policy<C, S> {
 
     fn field_left(&mut self, now: Instant) -> Option<Order> {
         let field = self.field.take()?;
+        if let Some(tap) = self.tap.as_mut() {
+            tap.before = None;
+        }
         match self.open {
             Open::Field => {
                 self.open = Open::Leaving {
@@ -396,21 +419,25 @@ impl<C: Clone + PartialEq, S: Clone + PartialEq> Policy<C, S> {
         if answered_after > TAP_ANSWERED || now > lifted + TAP_ANSWERED + CURSOR_FOLLOWS {
             return Some(false);
         }
-        match &field.cursor {
+        match tap.before.as_ref().unwrap_or(&field.cursor) {
             Cursor::Elsewhere => Some(false),
             _ if was_active && tap.again => Some(true),
             Cursor::Unknown if now < field.since + CURSOR_FOLLOWS => None,
             Cursor::Unknown => {
                 Some(!tap.asked && (was_active || answered_after < TAP_ANSWERED_AT_ONCE))
             }
-            Cursor::Lines(lines) => {
+            Cursor::Lines(lines) | Cursor::OwnLines(lines) => {
                 if field.lines == Lines::Everywhere {
                     return Some(true);
                 }
                 let several_lines = field.lines == Lines::Several;
+                let margin = if !was_active && answered_after < TAP_ANSWERED_AT_ONCE {
+                    NEW_FIELD_MARGIN
+                } else {
+                    FIELD_MARGIN
+                };
                 Some(lines.iter().any(|(top, bottom)| {
-                    tap.at.y >= top - FIELD_MARGIN
-                        && (tap.at.y <= bottom + FIELD_MARGIN || several_lines)
+                    tap.at.y >= top - margin && (tap.at.y <= bottom + margin || several_lines)
                 }))
             }
         }
@@ -804,7 +831,14 @@ impl State {
                                 let top = origin + f64::from(cursor.loc.y);
                                 (top, top + f64::from(cursor.size.h.max(LINE_HEIGHT)))
                             };
-                            Cursor::Lines(origins.into_iter().map(line).collect())
+                            let lines = origins.into_iter().map(line).collect();
+                            // Chromium and GTK have a cursor without a width. Qt has one with a width, and does not leave a
+                            // field when it goes to the next.
+                            if cursor.size.w == 0 && cursor.size.h > 0 {
+                                Cursor::OwnLines(lines)
+                            } else {
+                                Cursor::Lines(lines)
+                            }
                         })
                 }
             },
@@ -1175,6 +1209,58 @@ mod tests {
         bed.tap(APP, 110.0);
         bed.wait(500);
         assert!(bed.is_open());
+    }
+
+    #[test]
+    fn a_tap_that_moves_the_field_to_itself_does_not_open() {
+        for (kind, opens) in [(TEXT, false), (LINES, true)] {
+            let mut bed = Bed::new();
+            bed.enable(APP, "window", kind, 170.0);
+            bed.policy
+                .field_moved(Cursor::OwnLines(vec![(170.0, 190.0)]));
+            bed.wait(5000);
+            bed.tap(APP, 115.0);
+            bed.policy
+                .field_moved(Cursor::OwnLines(vec![(115.0, 135.0)]));
+            bed.wait(5000);
+            assert_eq!(bed.is_open(), opens);
+        }
+    }
+
+    #[test]
+    fn a_tap_on_the_next_field_counts_for_that_one() {
+        let mut bed = Bed::new();
+        bed.enable(APP, "window", TEXT, 170.0);
+        bed.policy
+            .field_moved(Cursor::OwnLines(vec![(170.0, 190.0)]));
+        bed.wait(5000);
+        bed.tap(APP, 115.0);
+        bed.disable();
+        bed.enable(APP, "window", TEXT, 115.0);
+        bed.wait(5000);
+        assert!(bed.is_open());
+    }
+
+    #[test]
+    fn a_tap_beside_a_field_opens_only_if_it_selects_the_field() {
+        // The cursor's line is from 100 to 120
+        for (tap, opens) in [(60.0, true), (160.0, true), (50.0, false), (170.0, false)] {
+            let mut bed = Bed::new();
+            bed.enable(APP, "window", TEXT, 300.0);
+            bed.wait(5000);
+            bed.tap(APP, tap);
+            bed.disable();
+            bed.enable(APP, "window", TEXT, 100.0);
+            bed.wait(5000);
+            assert_eq!(bed.is_open(), opens);
+        }
+        // The field had the focus before
+        let mut bed = Bed::new();
+        bed.enable(APP, "window", TEXT, 100.0);
+        bed.wait(5000);
+        bed.tap(APP, 70.0);
+        bed.wait(5000);
+        assert!(!bed.is_open());
     }
 
     #[test]
