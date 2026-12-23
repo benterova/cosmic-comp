@@ -3230,9 +3230,9 @@ impl Shell {
             let mut map = layer_map_for_output(&pending.output);
             map.map_layer(&pending.surface).unwrap();
         }
-        for workspace in self.workspaces.spaces_mut() {
-            workspace.tiling_layer.recalculate();
-        }
+        // Mapping already arranged the layers, so the next commit sees no change in the exclusive
+        // zone. Floating and maximized windows have to be updated here as well.
+        self.workspaces.recalculate();
 
         wants_focus.then(|| pending.surface.into())
     }
