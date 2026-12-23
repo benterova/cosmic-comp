@@ -1366,6 +1366,18 @@ impl Common {
         const THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
         const SCREENCOPY_THROTTLE: Option<Duration> = Some(Duration::from_nanos(16_666_666));
 
+        /// Windows out of sight get no callbacks, see [`State::refresh_sight`]. X11 has nothing like
+        /// the suspended state that would tell a client not to wait for them, so there it is only
+        /// one per second.
+        fn window_throttle(window: &CosmicSurface) -> Option<Option<Duration>> {
+            let is_x11 = window.x11_surface().is_some();
+            match window.is_out_of_sight() {
+                true if is_x11 => Some(THROTTLE),
+                true => None,
+                false => Some(throttle(window, is_x11)),
+            }
+        }
+
         fn throttle(session_holder: &impl SessionHolder, is_xwayland: bool) -> Option<Duration> {
             if is_xwayland {
                 Some(Duration::ZERO)
@@ -1407,10 +1419,9 @@ impl Common {
                 && let Some(grab_state) = move_grab.lock().unwrap().as_ref()
             {
                 for (window, _) in grab_state.element().windows() {
-                    if window.is_out_of_sight() {
+                    let Some(throttle) = window_throttle(&window) else {
                         continue;
-                    }
-                    let throttle = throttle(&window, window.x11_surface().is_some());
+                    };
                     window.send_frame(output, time, throttle, should_send);
                 }
             }
@@ -1435,27 +1446,24 @@ impl Common {
             .mapped()
             .for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    if window.is_out_of_sight() {
+                    let Some(throttle) = window_throttle(&window) else {
                         continue;
-                    }
-                    let throttle = throttle(&window, window.x11_surface().is_some());
+                    };
                     window.send_frame(output, time, throttle, should_send);
                 }
             });
 
         if let Some(active) = shell.active_space(output) {
             if let Some(fs) = active.get_fullscreen(shell.seats.last_active())
-                && !fs.surface.is_out_of_sight()
+                && let Some(throttle) = window_throttle(&fs.surface)
             {
-                let throttle = throttle(&fs.surface, fs.surface.x11_surface().is_some());
                 fs.surface.send_frame(output, time, throttle, should_send);
             }
             active.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    if window.is_out_of_sight() {
+                    let Some(throttle) = window_throttle(&window) else {
                         continue;
-                    }
-                    let throttle = throttle(&window, window.x11_surface().is_some());
+                    };
                     window.send_frame(output, time, throttle, should_send);
                 }
             });
@@ -1463,10 +1471,9 @@ impl Common {
             // other (throttled) windows
             active.minimized_windows.iter().for_each(|m| {
                 for window in m.windows() {
-                    if window.is_out_of_sight() {
+                    let Some(throttle) = window_throttle(&window) else {
                         continue;
-                    }
-                    let throttle = throttle(&window, window.x11_surface().is_some());
+                    };
                     window.send_frame(output, time, throttle, |_, _| None);
                 }
             });
@@ -1477,32 +1484,25 @@ impl Common {
                 .filter(|w| w.handle != active.handle)
             {
                 if let Some(fs) = space.get_fullscreen(shell.seats.last_active())
-                    && !fs.surface.is_out_of_sight()
+                    && let Some(own) = window_throttle(&fs.surface)
                 {
-                    let throttle = min(
-                        throttle(space, false),
-                        throttle(&fs.surface, fs.surface.x11_surface().is_some()),
-                    );
+                    let throttle = min(throttle(space, false), own);
                     fs.surface.send_frame(output, time, throttle, |_, _| None);
                 }
                 space.mapped().for_each(|mapped| {
                     for (window, _) in mapped.windows() {
-                        if window.is_out_of_sight() {
+                        let Some(own) = window_throttle(&window) else {
                             continue;
-                        }
-                        let throttle = min(
-                            throttle(space, false),
-                            throttle(&window, window.x11_surface().is_some()),
-                        );
+                        };
+                        let throttle = min(throttle(space, false), own);
                         window.send_frame(output, time, throttle, |_, _| None);
                     }
                 });
                 space.minimized_windows.iter().for_each(|m| {
                     for window in m.windows() {
-                        if window.is_out_of_sight() {
+                        let Some(throttle) = window_throttle(&window) else {
                             continue;
-                        }
-                        let throttle = throttle(&window, window.x11_surface().is_some());
+                        };
                         window.send_frame(output, time, throttle, |_, _| None);
                     }
                 })
