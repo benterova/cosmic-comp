@@ -789,6 +789,8 @@ impl SurfaceThreadState {
         // finish tracy frame
         let _ = self.vblank_frame.take();
 
+        let mut late = false;
+
         // mark last frame completed
         if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) =
             compositor.frame_submitted()
@@ -870,6 +872,13 @@ impl SurfaceThreadState {
 
             self.timings.presented(clock);
 
+            if let Some(presentation_time) = presentation_time
+                && !estimated_presentation_time.is_zero()
+            {
+                late = presentation_time.saturating_sub(estimated_presentation_time)
+                    > self.timings.refresh_interval() / 2;
+            }
+
             while let Ok(pending_image_copy_data) = frames.recv() {
                 pending_image_copy_data.send_success_when_ready(
                     self.output.current_transform(),
@@ -887,7 +896,11 @@ impl SurfaceThreadState {
             QueueState::WaitingForEstimatedVBlankAndQueued { .. } => unreachable!(),
         };
 
-        if redraw_needed || self.shell.read().animations_going() {
+        let redraw_needed = redraw_needed || self.shell.read().animations_going();
+        if let Some(stats) = &mut self.stats {
+            stats.presented(late, redraw_needed);
+        }
+        if redraw_needed {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(self.vblank_frame_name);
@@ -1376,6 +1389,7 @@ impl SurfaceThreadState {
                         }
 
                         let now = self.clock.now();
+                        let captures = frames.len();
                         for (session, frame, res) in frames {
                             if let Err(err) = send_screencopy_result(
                                 &mut renderer,
@@ -1389,6 +1403,10 @@ impl SurfaceThreadState {
                             ) {
                                 tracing::warn!(?err, "Failed to screencopy");
                             }
+                        }
+                        if let Some(stats) = &mut self.stats {
+                            stats.captures(captures);
+                            stats.done(Part::Capture);
                         }
 
                         if self.mirroring.is_none() {
@@ -1428,11 +1446,14 @@ impl SurfaceThreadState {
             }
         }
 
+        if let Some(stats) = &mut self.stats {
+            stats.done(Part::Report);
+        }
         for device in self.api.devices_mut()? {
             device.renderer_mut().cleanup_texture_cache()?;
         }
         if let Some(stats) = &mut self.stats {
-            stats.done(Part::Rest);
+            stats.done(Part::Cleanup);
         }
 
         Ok(())

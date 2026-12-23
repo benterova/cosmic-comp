@@ -86,7 +86,7 @@ impl WinitState {
                 state.update_primary_output(&self.output, &states);
                 state.send_dmabuf_feedback(&self.output, &states, |_| None);
                 if let Some(stats) = &mut self.stats {
-                    stats.done(Part::Rest);
+                    stats.done(Part::Cleanup);
                 }
                 if damage.is_some() {
                     let mut output_presentation_feedback = state

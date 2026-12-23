@@ -43,8 +43,12 @@ pub enum Part {
     Draw,
     /// Hand the frame to the display
     Queue,
-    /// Everything after that
-    Rest,
+    /// Copy it for screenshots and recordings
+    Capture,
+    /// Tell the main thread about it
+    Report,
+    /// Free what was dropped, such as textures
+    Cleanup,
 }
 
 /// The cost of the frames of one output
@@ -56,7 +60,11 @@ pub struct RenderStats {
     redraws: u32,
     elements: usize,
     last: Duration,
-    parts: [Duration; 4],
+    parts: [Duration; 6],
+    captures: usize,
+    presented: u32,
+    late: u32,
+    waited: u32,
 }
 
 impl RenderStats {
@@ -69,7 +77,11 @@ impl RenderStats {
             redraws: 0,
             elements: 0,
             last: Duration::ZERO,
-            parts: [Duration::ZERO; 4],
+            parts: [Duration::ZERO; 6],
+            captures: 0,
+            presented: 0,
+            late: 0,
+            waited: 0,
         })
     }
 
@@ -82,11 +94,24 @@ impl RenderStats {
         self.elements += count;
     }
 
+    pub fn captures(&mut self, count: usize) {
+        self.captures += count;
+    }
+
+    /// A frame is on the screen. It is `late` if that was not the refresh it was made for, so the GPU
+    /// or this thread took too long. With `more` the next frame is wanted already. Without, there is
+    /// nothing to do until an application or the user does something.
+    pub fn presented(&mut self, late: bool, more: bool) {
+        self.presented += 1;
+        self.late += late as u32;
+        self.waited += !more as u32;
+    }
+
     pub fn done(&mut self, part: Part) {
         let now = cpu_time();
         self.parts[part as usize] += now.saturating_sub(self.last);
         self.last = now;
-        if part == Part::Rest {
+        if part == Part::Cleanup {
             self.redraws += 1;
             if self.since.elapsed() >= Duration::from_secs(1) {
                 self.log();
@@ -107,7 +132,8 @@ impl RenderStats {
             "render stats: {:.1} s, {} redraws, {} frames drawn; per redraw: {:.1} elements, \
              {:.1} textures, {:.1} other draws, {:.1} fences, {:.1} waits, {:.1} uploads, \
              {:.1} imports, {:.1} binds; CPU ms: elements {:.2}, draw {:.2}, queue {:.2}, \
-             rest {:.2}, callbacks {:.2}",
+             capture {:.2}, report {:.2}, cleanup {:.2}, callbacks {:.2}; {} captures; \
+             {} presented, {} of them late, {} with nothing to draw next",
             seconds,
             self.redraws,
             count.frames,
@@ -122,8 +148,14 @@ impl RenderStats {
             ms(Part::Elements),
             ms(Part::Draw),
             ms(Part::Queue),
-            ms(Part::Rest),
+            ms(Part::Capture),
+            ms(Part::Report),
+            ms(Part::Cleanup),
             per_redraw(callbacks.wrapping_sub(self.callbacks) as f64 / 1e6),
+            self.captures,
+            self.presented,
+            self.late,
+            self.waited,
         );
         if let Some(new) = RenderStats::new() {
             *self = new;
