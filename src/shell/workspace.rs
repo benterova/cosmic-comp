@@ -1,4 +1,4 @@
-use crate::backend::render::wayland::SurfaceRenderElement;
+use crate::backend::render::wayland::{SurfaceRenderElement, rounded_texture::RoundedTexture};
 use crate::shell::focus::FocusTarget;
 use crate::shell::layout::tiling::RestoreTilingState;
 use crate::wayland::handlers::xdg_activation::ActivationContext;
@@ -2037,6 +2037,7 @@ where
     FullscreenPopup(CosmicWindowRenderElement<R>),
     Window(CosmicMappedRenderElement<R>),
     Backdrop(TextureRenderElement<GlesTexture>),
+    Card(RoundedTexture),
 }
 
 impl<R> Element for WorkspaceRenderElement<R>
@@ -2052,6 +2053,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.id(),
             WorkspaceRenderElement::Window(elem) => elem.id(),
             WorkspaceRenderElement::Backdrop(elem) => elem.id(),
+            WorkspaceRenderElement::Card(elem) => elem.id(),
         }
     }
 
@@ -2063,6 +2065,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.current_commit(),
             WorkspaceRenderElement::Window(elem) => elem.current_commit(),
             WorkspaceRenderElement::Backdrop(elem) => elem.current_commit(),
+            WorkspaceRenderElement::Card(elem) => elem.current_commit(),
         }
     }
 
@@ -2074,6 +2077,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.src(),
             WorkspaceRenderElement::Window(elem) => elem.src(),
             WorkspaceRenderElement::Backdrop(elem) => elem.src(),
+            WorkspaceRenderElement::Card(elem) => elem.src(),
         }
     }
 
@@ -2085,6 +2089,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Window(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.geometry(scale),
+            WorkspaceRenderElement::Card(elem) => elem.geometry(scale),
         }
     }
 
@@ -2096,6 +2101,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.location(scale),
             WorkspaceRenderElement::Window(elem) => elem.location(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.location(scale),
+            WorkspaceRenderElement::Card(elem) => elem.location(scale),
         }
     }
 
@@ -2107,6 +2113,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.transform(),
             WorkspaceRenderElement::Window(elem) => elem.transform(),
             WorkspaceRenderElement::Backdrop(elem) => elem.transform(),
+            WorkspaceRenderElement::Card(elem) => elem.transform(),
         }
     }
 
@@ -2122,6 +2129,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Window(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Backdrop(elem) => elem.damage_since(scale, commit),
+            WorkspaceRenderElement::Card(elem) => elem.damage_since(scale, commit),
         }
     }
 
@@ -2133,6 +2141,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Window(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Backdrop(elem) => elem.opaque_regions(scale),
+            WorkspaceRenderElement::Card(elem) => elem.opaque_regions(scale),
         }
     }
 
@@ -2144,6 +2153,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.alpha(),
             WorkspaceRenderElement::Window(elem) => elem.alpha(),
             WorkspaceRenderElement::Backdrop(elem) => elem.alpha(),
+            WorkspaceRenderElement::Card(elem) => elem.alpha(),
         }
     }
 
@@ -2155,6 +2165,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.kind(),
             WorkspaceRenderElement::Window(elem) => elem.kind(),
             WorkspaceRenderElement::Backdrop(elem) => elem.kind(),
+            WorkspaceRenderElement::Card(elem) => elem.kind(),
         }
     }
 
@@ -2166,6 +2177,7 @@ where
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Window(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Backdrop(elem) => elem.is_framebuffer_effect(),
+            WorkspaceRenderElement::Card(elem) => elem.is_framebuffer_effect(),
         }
     }
 }
@@ -2200,6 +2212,16 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
             }
+            WorkspaceRenderElement::Card(elem) => elem
+                .draw(
+                    R::glow_frame_mut(frame),
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    cache,
+                )
+                .map_err(R::from_gles_error),
             WorkspaceRenderElement::Backdrop(elem) => RenderElement::<GlowRenderer>::draw(
                 elem,
                 R::glow_frame_mut(frame),
@@ -2226,6 +2248,7 @@ where
             WorkspaceRenderElement::Backdrop(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
             }
+            WorkspaceRenderElement::Card(_) => None,
         }
     }
 
@@ -2252,6 +2275,7 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
+            WorkspaceRenderElement::Card(_) => Ok(()),
             WorkspaceRenderElement::Backdrop(elem) => {
                 RenderElement::<GlowRenderer>::capture_framebuffer(
                     elem,
@@ -2340,5 +2364,15 @@ where
 {
     fn from(elem: TextureRenderElement<GlesTexture>) -> Self {
         WorkspaceRenderElement::Backdrop(elem)
+    }
+}
+
+impl<R> From<RoundedTexture> for WorkspaceRenderElement<R>
+where
+    R: AsGlowRenderer,
+    R::TextureId: Send + 'static,
+{
+    fn from(elem: RoundedTexture) -> Self {
+        WorkspaceRenderElement::Card(elem)
     }
 }

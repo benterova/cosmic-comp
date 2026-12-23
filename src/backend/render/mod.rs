@@ -34,7 +34,7 @@ use crate::{
         focus::{FocusTarget, Stage, render_input_order, target::WindowGroup},
         grabs::{SeatMenuGrabState, SeatMoveGrabState},
         layout::tiling::ANIMATION_DURATION,
-        motion::{self, Place, Placement, Snapshot},
+        motion::{self, Look, Page, Place, Placement, Snapshot},
         tablet,
         zoom::ZoomState,
     },
@@ -838,6 +838,13 @@ where
         )
     };
     let crop_to_output = |element| place(element, &Placement::REST);
+    let place_moved = |element, placement: &Placement| {
+        Some(RelocateRenderElement::from_element(
+            place(element, placement)?,
+            placement.offset.to_physical_precise_round(scale),
+            Relocate::Relative,
+        ))
+    };
 
     let bar = GestureBar::new(&shell, output, workspace, last_active_seat);
     if element_filter != ElementFilter::ExcludeWorkspaceOverview {
@@ -851,6 +858,23 @@ where
         .motion
         .app_placement(output, frame_time)
         .unwrap_or(Placement::REST);
+    if let Some(recents) = shell.motion.recents_on(output) {
+        for (label, center, alpha) in recents.labels(frame_time) {
+            label.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
+                elements.push(CosmicElement::Zoom(elem))
+            });
+        }
+        if let Some((text, center, alpha)) = recents.empty_text(frame_time) {
+            text.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
+                elements.push(CosmicElement::Zoom(elem))
+            });
+        }
+        if let Some((button, center, alpha)) = recents.button(frame_time) {
+            button.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
+                elements.push(CosmicElement::Zoom(elem))
+            });
+        }
+    }
     if let Some((arrow, center, armed)) = shell.motion.back_arrow(output, frame_time) {
         arrow.push_render_elements(renderer, center, scale, armed, &mut |elem| {
             elements.push(CosmicElement::Zoom(elem))
@@ -1178,35 +1202,34 @@ where
                     }
                 }
                 if workspace.handle == current.0 {
-                    for (idx, (page, placement)) in
-                        shell.motion.pages(output, frame_time).enumerate()
-                    {
-                        let mut push = |elem: WorkspaceRenderElement<R>| {
-                            if let Some(elem) = place(elem, &placement) {
-                                elements.push(CosmicElement::Workspace(
-                                    RelocateRenderElement::from_element(
-                                        elem,
-                                        placement.offset.to_physical_precise_round(scale),
-                                        Relocate::Relative,
-                                    ),
-                                ));
-                            }
-                        };
-                        if let Some(snapshot) = &page.snapshot {
-                            for elem in
-                                snapshot.elements(renderer, page.location, scale, placement.alpha)
-                            {
-                                push(elem.into());
-                            }
-                        }
+                    for (idx, (page, look)) in shell.motion.pages(output, frame_time).enumerate() {
+                        page_elements(renderer, output, page, &look, &mut |elem| {
+                            elements.extend(
+                                place_moved(elem, &look.placement).map(CosmicElement::Workspace),
+                            )
+                        });
                         if page.fills_zone
-                            && let Some(elem) = bar.strip(renderer, 6 + idx, placement.alpha)
+                            && look.strip > 0.0
+                            && let Some(elem) = bar.strip(renderer, 6 + idx, look.strip)
                         {
-                            push(elem.into());
+                            elements.extend(
+                                place_moved(elem.into(), &look.placement)
+                                    .map(CosmicElement::Workspace),
+                            );
                         }
                     }
                 }
+                // Below the applications, also if they are not drawn from their last frame
+                let dim = match workspace.handle == current.0 {
+                    true => shell.motion.chrome(output, frame_time),
+                    false => 0.0,
+                };
+                let dim = (dim > 0.0)
+                    .then(|| overview_dim(renderer, output, dim as f32))
+                    .and_then(|elem| place(elem.into(), &Placement::REST))
+                    .map(Into::into);
                 if shell.hides_windows(output) {
+                    elements.extend(dim);
                     return ControlFlow::Continue(());
                 }
                 // The strip below the windows is a part of them.
@@ -1250,6 +1273,7 @@ where
                         }
                     },
                 );
+                elements.extend(dim);
             }
         };
 
@@ -1257,6 +1281,76 @@ where
     })?;
 
     Ok(elements)
+}
+
+/// How dark the background of the overview is
+const OVERVIEW_DIM: f32 = 0.45;
+
+fn overview_dim<R: AsGlowRenderer>(
+    renderer: &R,
+    output: &Output,
+    openness: f32,
+) -> PixelShaderElement {
+    struct DimId(Id);
+    let id = output
+        .user_data()
+        .get_or_insert_threadsafe(|| DimId(Id::new()));
+    BackdropShader::element(
+        renderer,
+        id.0.clone(),
+        Rectangle::from_size(output.geometry().size.as_logical().as_local()),
+        0.0,
+        OVERVIEW_DIM * openness,
+        [0.0; 3],
+    )
+}
+
+/// The last frame of an application, without what moves it
+fn page_elements<R>(
+    renderer: &R,
+    output: &Output,
+    page: &Page,
+    look: &Look,
+    push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+) where
+    R: AsGlowRenderer,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let scale = output.current_scale().fractional_scale();
+    let alpha = look.placement.alpha;
+    // It is made smaller together with the application.
+    let radius = look.radius / look.placement.scale;
+    for (snapshot, location) in &page.dialogs {
+        for elem in snapshot.elements(renderer, *location, scale, alpha) {
+            push(elem.into());
+        }
+    }
+    let Some(snapshot) = &page.snapshot else {
+        push(
+            BackdropShader::element(
+                renderer,
+                page.id.clone(),
+                page.geometry.to_i32_round().as_local(),
+                radius as f32,
+                alpha,
+                [0.2; 3],
+            )
+            .into(),
+        );
+        return;
+    };
+    if radius < 0.5 {
+        for elem in snapshot.elements(renderer, page.location, scale, alpha) {
+            push(elem.into());
+        }
+        return;
+    }
+    let elements =
+        snapshot.rounded_elements(renderer, page.location, scale, alpha, page.geometry, radius);
+    for elem in elements {
+        push(elem.into());
+    }
 }
 
 fn session_lock_elements<R>(

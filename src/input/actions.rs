@@ -8,6 +8,7 @@ use crate::{
         WorkspaceDelta,
         focus::{FocusTarget, target::KeyboardFocusTarget},
         layout::tiling::SwapWindowGrab,
+        tablet,
     },
     utils::prelude::*,
     wayland::{
@@ -1039,6 +1040,11 @@ impl State {
 
             Action::ToggleSticky => {
                 self.common.shell.write().toggle_sticky_current(seat);
+            }
+
+            // The compositor draws the overview of the tablet mode.
+            Action::System(shortcuts::action::System::WorkspaceOverview) if tablet::motion() => {
+                self.toggle_recents(seat, &seat.active_output());
             }
 
             // Gets the configured command for a given system action.

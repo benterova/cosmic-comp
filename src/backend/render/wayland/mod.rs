@@ -21,6 +21,7 @@ use crate::{
 
 pub mod blur_effect;
 pub mod clipped_surface;
+pub mod rounded_texture;
 
 render_elements! {
     pub SurfaceRenderElement<R> where R: AsGlowRenderer + ImportAll, R::TextureId: Send;

@@ -97,6 +97,7 @@ use crate::{
     },
 };
 
+pub mod app_info;
 pub mod element;
 pub mod focus;
 pub mod grabs;
@@ -104,6 +105,7 @@ pub mod home;
 pub mod layout;
 pub mod motion;
 pub mod quick_switch;
+pub mod recents;
 mod seats;
 pub mod tablet;
 mod workspace;
@@ -3453,6 +3455,9 @@ impl Shell {
         else {
             return;
         };
+        if self.hides_windows(&workspace.output) {
+            return;
+        }
         // `None` if it is hidden in a stack
         let Some((location, geometry)) = workspace.window_place(&window) else {
             return;

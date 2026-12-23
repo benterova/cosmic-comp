@@ -26,3 +26,5 @@ window-menu-resize-edge-top = Top
 window-menu-resize-edge-left = Left
 window-menu-resize-edge-right = Right
 window-menu-resize-edge-bottom = Bottom
+recents-clear-all = Clear all
+recents-empty = No open applications

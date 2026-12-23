@@ -58,6 +58,8 @@ impl State {
         } else if dismiss_popup(seat) {
         } else if has(Style::FromBottom) {
             self.hide_keyboard(seat, &output);
+        } else if self.common.shell.read().motion.has_open_recents(&output) {
+            self.leave_recents(seat, &output);
         } else if has(Style::Grow) {
             self.run_edge_swipe_action(EdgeSwipeAction::AppLibrary, seat, time);
         } else if has(Style::Shrink) {

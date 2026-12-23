@@ -9,14 +9,21 @@ use crate::{
     backend::render::{
         animations::spring::{Spring, SpringParams},
         element::AsGlowRenderer,
+        wayland::rounded_texture::RoundedTexture,
     },
-    shell::{element::gesture::BackArrow, home, tablet},
+    shell::{
+        CosmicSurface,
+        element::gesture::{BackArrow, ClearButton, EmptyText},
+        home,
+        recents::{self, GAP, Recents, beside},
+        tablet,
+    },
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::protocols::workspace::WorkspaceHandle,
 };
 use smithay::{
     backend::renderer::{
-        ContextId, Renderer,
+        ContextId, Renderer, Texture,
         element::{Id, Kind, texture::TextureRenderElement},
         gles::GlesTexture,
         multigpu::MultiTexture,
@@ -79,6 +86,21 @@ impl Glide {
 
     pub fn start(&self) -> &Instant {
         &self.start
+    }
+
+    /// For a longer way of `distance` steps, which takes more time.
+    pub fn soft(from: f64, to: f64, velocity: f64, start: Instant, distance: f64) -> Self {
+        let spring = Spring {
+            from,
+            to,
+            initial_velocity: velocity,
+            params: SpringParams::new(1.0, STIFFNESS / distance.clamp(1.0, 5.0), EPSILON),
+        };
+        Glide {
+            spring,
+            start,
+            duration: spring.duration(),
+        }
     }
 
     pub fn value(&self, now: Instant) -> f64 {
@@ -148,7 +170,7 @@ impl Placement {
     };
 
     /// On the way to `other`, which is reached with a `progress` of 1. Both have the same center.
-    fn towards(&self, other: &Placement, progress: f64) -> Placement {
+    pub fn towards(&self, other: &Placement, progress: f64) -> Placement {
         let mix = |from: f64, to: f64| from + (to - from) * progress;
         Placement {
             offset: Point::new(
@@ -353,6 +375,42 @@ impl Snapshot {
         ))
     }
 
+    /// The same with round corners, for a window with this `geometry` on the output.
+    pub fn rounded_elements<R: AsGlowRenderer>(
+        &self,
+        renderer: &R,
+        location: Point<f64, Logical>,
+        scale: f64,
+        alpha: f32,
+        geometry: Rectangle<f64, Logical>,
+        radius: f64,
+    ) -> Vec<RoundedTexture> {
+        let context = renderer.glow_renderer().context_id();
+        // The same order and the same ones as the elements
+        self.0
+            .iter()
+            .filter_map(|surface| {
+                let (_, texture) = surface.textures.iter().find(|(id, _)| *id == context)?;
+                let place = Rectangle::new(location + surface.location, surface.view.dst.to_f64());
+                let size = texture
+                    .size()
+                    .to_logical(surface.buffer_scale, surface.buffer_transform);
+                Some((
+                    place,
+                    size.to_f64(),
+                    surface.view.src,
+                    surface.buffer_transform,
+                ))
+            })
+            .zip(self.elements(renderer, location, scale, alpha))
+            .map(|((place, size, src, transform), elem)| {
+                RoundedTexture::new(
+                    renderer, elem, place, src, size, transform, geometry, radius,
+                )
+            })
+            .collect()
+    }
+
     /// Elements for a surface at `location`, front to back.
     pub fn elements<R: AsGlowRenderer>(
         &self,
@@ -429,6 +487,8 @@ struct AppMotion {
     aside: (f64, Option<Glide>),
     /// Where it was when the finger took it out of another motion, and how far it has caught up
     caught: Option<(Placement, Glide)>,
+    /// Its last frame, which is drawn in place of its windows
+    main: Option<Page>,
     /// The applications beside it
     beside: Vec<Page>,
     /// They show up when the finger pauses, to tell that letting go opens the overview: 1 when
@@ -462,6 +522,7 @@ impl AppMotion {
             phase,
             aside: (0.0, None),
             caught: None,
+            main: None,
             beside: Vec::new(),
             attached: Glide::new(0.0, 0.0, 0.0, Instant::now()),
         }
@@ -593,7 +654,7 @@ enum SlidePhase {
     Settling(Glide),
 }
 
-/// The last frame of an application that is not on screen.
+/// The last frame of an application
 #[derive(Debug)]
 pub struct Page {
     /// -1 for the older one on the left, 1 for the newer one on the right, 0 for the one on screen
@@ -601,8 +662,45 @@ pub struct Page {
     pub snapshot: Option<Snapshot>,
     /// Location of the surface, relative to the output
     pub location: Point<f64, Logical>,
+    /// Of the window, relative to the output
+    pub geometry: Rectangle<f64, Logical>,
+    /// The dialogs above it with their locations, front to back
+    pub dialogs: Vec<(Snapshot, Point<f64, Logical>)>,
     /// Whether it fills the area above the gesture bar
     pub fills_zone: bool,
+    /// Of what is drawn if there is no frame
+    pub id: Id,
+}
+
+/// How to draw a [`Page`]
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    pub placement: Placement,
+    /// Radius of its corners on screen
+    pub radius: f64,
+    /// Alpha of the strip below it that belongs to the gesture bar
+    pub strip: f32,
+}
+
+impl Look {
+    /// In a row of applications of full size
+    fn flat(placement: Placement) -> Look {
+        Look {
+            placement,
+            radius: 0.0,
+            strip: placement.alpha,
+        }
+    }
+
+    /// It turns into a card while it gets smaller.
+    fn card(placement: Placement) -> Look {
+        let card = ((1.0 - placement.scale) / 0.15).clamp(0.0, 1.0);
+        Look {
+            placement,
+            radius: recents::RADIUS * card,
+            strip: placement.alpha * (1.0 - card) as f32,
+        }
+    }
 }
 
 impl Slide {
@@ -629,15 +727,6 @@ impl Slide {
     }
 }
 
-/// The placement of an application `side` pages beside the one at `placement`
-fn beside(placement: &Placement, side: i32, width: f64) -> Placement {
-    let mut placement = *placement;
-    placement.offset.x += side as f64 * (width + PAGE_GAP) * placement.scale;
-    placement
-}
-
-/// Space between two applications while they move, in logical pixels.
-const PAGE_GAP: f64 = 32.0;
 /// They get smaller by this much on the way, so that they can be told apart.
 const PAGE_SHRINK: f64 = 0.06;
 
@@ -648,7 +737,7 @@ fn page_placement(output_size: Size<i32, Logical>, offset: f64) -> Placement {
     let away = (offset.abs().min((1.0 - offset.abs()).abs()) / 0.2).min(1.0);
     let scale = 1.0 - PAGE_SHRINK * away * away * (3.0 - 2.0 * away);
     Placement {
-        offset: Point::new(offset * (w + PAGE_GAP) * scale, 0.0),
+        offset: Point::new(offset * (w + GAP) * scale, 0.0),
         center: Point::new(w / 2.0, h / 2.0),
         scale,
         alpha: 1.0,
@@ -712,6 +801,7 @@ pub struct Motion {
     pull: Option<(Output, f64)>,
     app: Option<AppMotion>,
     slide: Option<Slide>,
+    recents: Option<Recents>,
     back: Option<BackMotion>,
     /// One more frame is needed to show the final state
     dirty: AtomicBool,
@@ -725,6 +815,7 @@ impl Motion {
         self.pull = None;
         self.app = None;
         self.slide = None;
+        self.recents = None;
         self.back = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -743,6 +834,10 @@ impl Motion {
                 !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
             })
             || self.slide.as_ref().is_some_and(|slide| slide.glides(now))
+            || self
+                .recents
+                .as_ref()
+                .is_some_and(|recents| recents.glides(now))
     }
 
     /// Forget what has arrived. Returns `true` if a surface with an exclusive zone has arrived and
@@ -786,6 +881,10 @@ impl Motion {
             self.slide = None;
             arrived = true;
         }
+        if (self.recents.as_ref()).is_some_and(|recents| recents.is_over(now)) {
+            self.recents = None;
+            arrived = true;
+        }
         if self
             .back
             .as_ref()
@@ -801,6 +900,7 @@ impl Motion {
             && self.closing.is_empty()
             && self.app.is_none()
             && self.slide.is_none()
+            && !(self.recents.as_ref()).is_some_and(|recents| recents.moves(now))
             && self.back.is_none()
             && let Some(stats) = self.stats.lock().unwrap().take()
         {
@@ -821,6 +921,7 @@ impl Motion {
         if self.closing.is_empty()
             && self.app.is_none()
             && self.slide.is_none()
+            && !(self.recents.as_ref()).is_some_and(|recents| recents.moves(now))
             && self.back.is_none()
             && !self.layers.iter().any(moves)
         {
@@ -1030,7 +1131,7 @@ impl Motion {
 
     /// Whether the application on screen can follow a finger from the bottom edge.
     pub fn can_move_app(&self, output: &Output) -> bool {
-        !self.has_layer(output, &[Style::Grow, Style::Shrink])
+        !self.has_layer(output, &[Style::Grow, Style::Shrink]) && !self.has_open_recents(output)
     }
 
     /// The finger that moves the application is `distance` above the bottom edge, as a part of the
@@ -1041,7 +1142,11 @@ impl Motion {
         let slide = self.slide.take().filter(|slide| slide.output == *output);
         let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
         let caught = Glide::new(0.0, 1.0, 0.0, now);
-        if let Some(slide) = slide {
+        if let Some(recents) = self.recents.take() {
+            // It was on its way to the screen or home.
+            app.caught = Some((recents.base(now), caught));
+            app.main = recents.take_opening();
+        } else if let Some(slide) = slide {
             app.caught = Some((slide.placement(now), caught));
             app.beside = slide.pages;
             // They leave to the sides unless the finger pauses.
@@ -1053,6 +1158,17 @@ impl Motion {
         app.aside = (aside, None);
         self.app = Some(app);
         self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the application on screen still needs [`Motion::set_main`].
+    pub fn needs_main(&self) -> bool {
+        self.app.as_ref().is_some_and(|app| app.main.is_none())
+    }
+
+    pub fn set_main(&mut self, page: Option<Page>) {
+        if let Some(app) = self.app.as_mut() {
+            app.main = page.filter(|page| page.snapshot.is_some());
+        }
     }
 
     /// Whether [`Motion::attach`] still needs the applications beside the one on screen.
@@ -1106,8 +1222,22 @@ impl Motion {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// The windows come back from the home screen. They grow from the point `from` on the output.
-    pub fn bring_app(&mut self, output: &Output, from: Option<Point<f64, Logical>>) {
+    /// The windows come back from the home screen, because `window` is used now. They grow from the
+    /// point `from` on the output, or from their place in the overview.
+    pub fn bring_app(
+        &mut self,
+        output: &Output,
+        window: &CosmicSurface,
+        from: Option<Point<f64, Logical>>,
+    ) {
+        if let Some(recents) = self.recents.as_mut().filter(|r| r.output == *output) {
+            if recents.open(window, Instant::now()) {
+                self.app = None;
+                self.redraw();
+                return;
+            }
+            self.recents = None;
+        }
         let slides = self
             .slide
             .as_ref()
@@ -1199,19 +1329,19 @@ impl Motion {
             .map_or(0.0, |slide| slide.value(Instant::now()))
     }
 
-    /// Let go. If the application at `side` is on screen now, `left` is the one that was there
+    /// Let go. The application at `side` is on screen now, and `left` is the one that was there
     /// before. `velocity` is in pages per second.
-    pub fn release_slide(&mut self, left: Option<Page>, velocity: f64) {
+    pub fn release_slide(&mut self, side: i32, left: Option<Page>, velocity: f64) {
         let now = Instant::now();
         if let Some(slide) = self.slide.as_mut() {
             let mut from = slide.value(now);
-            if let Some(page) = left {
-                from -= page.side as f64;
+            if side != 0 {
+                from += side as f64;
                 if let Some((from, _)) = slide.caught.as_mut() {
                     let width = slide.output.geometry().size.w as f64;
-                    *from = beside(from, -page.side, width);
+                    *from = beside(from, side as f64, width);
                 }
-                slide.pages = vec![page];
+                slide.pages = left.into_iter().collect();
             }
             slide.phase = SlidePhase::Settling(Glide::new(from, 0.0, velocity, now));
         }
@@ -1219,11 +1349,7 @@ impl Motion {
     }
 
     /// The applications beside the one on screen, and where to draw them.
-    pub fn pages(
-        &self,
-        output: &Output,
-        now: Instant,
-    ) -> impl Iterator<Item = (&Page, Placement)> + '_ {
+    pub fn pages(&self, output: &Output, now: Instant) -> impl Iterator<Item = (&Page, Look)> + '_ {
         let width = output.geometry().size.w as f64;
         let app = self
             .app
@@ -1235,11 +1361,15 @@ impl Motion {
                 // They come in from outside.
                 let away = (1.0 - app.attached.value(now)) * 0.3 * width;
                 let is_seen = app.attached.target() > 0.0 || !app.attached.done(now);
-                app.beside.iter().filter(move |_| is_seen).map(move |page| {
-                    let mut placement = beside(&placement, page.side, width);
+                let main = app
+                    .main
+                    .iter()
+                    .map(move |page| (page, Look::card(placement)));
+                main.chain(app.beside.iter().filter(move |_| is_seen).map(move |page| {
+                    let mut placement = beside(&placement, page.side as f64, width);
                     placement.offset.x += page.side as f64 * away;
-                    (page, placement)
-                })
+                    (page, Look::card(placement))
+                }))
             });
         self.slide
             .as_ref()
@@ -1248,12 +1378,96 @@ impl Motion {
             .flat_map(move |slide| {
                 // All of them have the same size, so the one on screen decides about it.
                 let placement = slide.placement(now);
-                slide
-                    .pages
-                    .iter()
-                    .map(move |page| (page, beside(&placement, page.side, width)))
+                slide.pages.iter().map(move |page| {
+                    let placement = beside(&placement, page.side as f64, width);
+                    (page, Look::flat(placement))
+                })
             })
             .chain(app)
+            .chain(
+                self.recents_on(output)
+                    .into_iter()
+                    .flat_map(move |recents| recents.pages(now))
+                    .map(|(page, placement)| (page, Look::card(placement))),
+            )
+    }
+
+    /// Whether [`Motion::pages`] has the application on screen, so that its window is not drawn.
+    pub fn draws_app(&self, output: &Output) -> bool {
+        self.recents_on(output).is_some()
+            || (self.app.as_ref()).is_some_and(|app| app.output == *output && app.main.is_some())
+    }
+
+    /// The overview, also while it goes away
+    pub fn recents_on(&self, output: &Output) -> Option<&Recents> {
+        self.recents
+            .as_ref()
+            .filter(|recents| recents.output == *output)
+    }
+
+    pub fn recents_output(&self) -> Option<Output> {
+        self.recents.as_ref().map(|recents| recents.output.clone())
+    }
+
+    /// The overview if it can be used
+    pub fn open_recents(&mut self, output: &Output) -> Option<&mut Recents> {
+        self.recents
+            .as_mut()
+            .filter(|recents| recents.output == *output && recents.is_open())
+    }
+
+    pub fn has_open_recents(&self, output: &Output) -> bool {
+        self.recents_on(output).is_some_and(Recents::is_open)
+    }
+
+    /// Open the overview. The application a finger has moved goes on to its place there.
+    pub fn show_recents(
+        &mut self,
+        output: &Output,
+        cards: Vec<recents::Card>,
+        current: Option<usize>,
+        velocity: (f64, f64),
+        texts: (ClearButton, EmptyText),
+    ) {
+        let now = Instant::now();
+        let openness = self.chrome(output, now);
+        let app = self.app.take().filter(|app| app.output == *output);
+        let slide = self.slide.take().filter(|slide| slide.output == *output);
+        let from = app
+            .map(|app| app.placement(now))
+            .or_else(|| Some(slide?.placement(now)))
+            .unwrap_or_else(|| app_placement(output.geometry().size.as_logical(), 0.0));
+        self.recents = Some(Recents::new(
+            output,
+            cards,
+            current.unwrap_or(0),
+            current.map(|_| from),
+            velocity,
+            openness,
+            texts,
+            now,
+        ));
+        self.redraw();
+    }
+
+    pub fn redraw(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// How far the background is dimmed and the home screen gone, because the overview is there or
+    /// would be if the finger let go
+    pub fn chrome(&self, output: &Output, now: Instant) -> f64 {
+        if let Some(recents) = self.recents_on(output) {
+            return recents.openness(now);
+        }
+        let Some(app) = self.app.as_ref().filter(|app| app.output == *output) else {
+            return 0.0;
+        };
+        let goes = match app.phase {
+            AppPhase::GoingHome(_, glide, ..) | AppPhase::Coming(_, glide) => glide.value(now),
+            _ => 0.0,
+        };
+        (app.attached.value(now) * (1.0 - goes)).clamp(0.0, 1.0)
     }
 
     /// Where to draw the windows on `output` while a finger moves them.
@@ -1276,6 +1490,7 @@ impl Motion {
                 .slide
                 .as_ref()
                 .is_some_and(|slide| slide.output == *output)
+            || self.recents_on(output).is_some()
     }
 
     /// Must be called while the surface is still in the layer map of `output`.
@@ -1351,7 +1566,13 @@ impl Motion {
     ) -> Option<Placement> {
         if layer.namespace() == home::NAMESPACE {
             // The overview is transparent, and two sets of applications would be hard to read.
-            let overview = self.overview_openness(output, now);
+            let overview = self
+                .overview_openness(output, now)
+                .max(self.chrome(output, now))
+                .max(match self.recents_on(output) {
+                    Some(recents) if !recents.is_open() && recents.hides_home() => 1.0,
+                    _ => 0.0,
+                });
             return (overview > 0.0).then(|| Style::Grow.placement(geometry, 1.0 - overview));
         }
         let motion = self.layers.iter().find(|motion| motion.layer == *layer)?;
@@ -1488,7 +1709,7 @@ mod tests {
         // Letting go swaps the roles of the two pages, which must not show.
         for offset in [0.05, 0.3, 0.7, 0.95] {
             let page = page_placement(size, offset);
-            let left = beside(&page, -1, 1280.0).offset.x;
+            let left = beside(&page, -1.0, 1280.0).offset.x;
             let after = page_placement(size, offset - 1.0);
             assert!((left - after.offset.x).abs() < 1e-6);
             assert_eq!(page.scale, after.scale);

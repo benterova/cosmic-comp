@@ -98,6 +98,7 @@ pub mod back;
 pub mod edge_swipe;
 pub mod gestures;
 pub mod osk;
+pub mod recents;
 pub mod swipe_up;
 pub mod tablet_emu;
 
@@ -778,6 +779,7 @@ impl State {
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();
+                    self.recents_motion(None, position, event.time());
                     ptr.motion(
                         self,
                         new_under.clone(),
@@ -893,6 +895,7 @@ impl State {
                         .map(|(target, pos)| (target, pos.as_logical()));
 
                     let ptr = seat.get_pointer().unwrap();
+                    self.recents_motion(None, position, event.time());
                     ptr.motion(
                         self,
                         under,
@@ -956,6 +959,16 @@ impl State {
                             || seat.has_active_xwayland_grab(&surface)
                     })
                 });
+
+                if event.state() == ButtonState::Pressed {
+                    let output = seat.active_output();
+                    let position = seat.get_pointer().unwrap().current_location().as_global();
+                    if self.recents_down(&seat, &output, position, None, event.time()) {
+                        return;
+                    }
+                } else if self.recents_up(None, event.time()) {
+                    return;
+                }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
@@ -1231,6 +1244,17 @@ impl State {
                             self.update_zoom(&seat, change, event.source() == AxisSource::Wheel);
                         }
                     } else {
+                        let distance = [(Axis::Vertical, 1.0), (Axis::Horizontal, -1.0)]
+                            .into_iter()
+                            .filter_map(|(axis, sign)| {
+                                let steps = || event.amount_v120(axis);
+                                Some(sign * event.amount(axis).or_else(steps)?)
+                            })
+                            .sum::<f64>();
+                        let steps = event.source() != AxisSource::Finger;
+                        if self.recents_axis(&seat, distance, steps) {
+                            return;
+                        }
                         let mut frame = AxisFrame::new(event.time()).source(event.source());
                         let horizontal_amount = event
                             .amount(Axis::Horizontal)
@@ -1616,7 +1640,10 @@ impl State {
                     std::mem::drop(shell);
 
                     self.common.touch_points += 1;
-                    if self.edge_swipe_down(&seat, &output, position, event.slot(), event.time()) {
+                    let slot = event.slot();
+                    if self.recents_down(&seat, &output, position, Some(slot), event.time())
+                        || self.edge_swipe_down(&seat, &output, position, slot, event.time())
+                    {
                         return;
                     }
                     self.common.shell.write().use_order.settle();
@@ -1695,7 +1722,9 @@ impl State {
 
                     std::mem::drop(shell);
 
-                    if self.edge_swipe_motion(event.slot(), position, event.time()) {
+                    if self.recents_motion(Some(event.slot()), position, event.time())
+                        || self.edge_swipe_motion(event.slot(), position, event.time())
+                    {
                         return;
                     }
                     osk::moved(position.as_logical());
@@ -1728,7 +1757,9 @@ impl State {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     std::mem::drop(shell);
                     self.common.touch_points = self.common.touch_points.saturating_sub(1);
-                    if self.edge_swipe_up(event.slot(), event.time()) {
+                    if self.recents_up(Some(event.slot()), event.time())
+                        || self.edge_swipe_up(event.slot(), event.time())
+                    {
                         return;
                     }
                     self.osk_finger_lifted();
@@ -1755,6 +1786,7 @@ impl State {
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     self.common.touch_points = 0;
+                    self.recents_cancel();
                     self.edge_swipe_cancel();
                     let touch = seat.get_touch().unwrap();
                     touch.cancel(self);

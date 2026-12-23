@@ -6,9 +6,17 @@
 //! stays as it is; otherwise the second swipe would lead back to where the first one came from.
 //! It is brought up to date once the user does something with an application.
 
-use super::{CosmicSurface, Shell, Workspace, focus::FocusTarget};
-use crate::state::State;
-use smithay::{input::Seat, output::Output, utils::IsAlive};
+use super::{
+    CosmicSurface, Shell, Workspace,
+    focus::FocusTarget,
+    motion::{Page, Snapshot},
+    tablet::LayerMapExt,
+};
+use crate::{state::State, utils::prelude::*};
+use smithay::{
+    backend::renderer::element::Id, desktop::layer_map_for_output, input::Seat, output::Output,
+    utils::IsAlive, wayland::seat::WaylandFocus,
+};
 
 /// Windows (or anything that can stand for them in a test), last used first
 #[derive(Debug)]
@@ -120,12 +128,12 @@ impl Shell {
         Some(self.main_window(&window))
     }
 
-    /// The next older and the next newer application on `output`.
-    pub fn quick_switch_neighbours(
+    /// The applications on `output`, last used first, and which one is on screen.
+    pub fn apps_on(
         &self,
         output: &Output,
         seat: &Seat<State>,
-    ) -> (Option<CosmicSurface>, Option<CosmicSurface>) {
+    ) -> (Vec<CosmicSurface>, Option<CosmicSurface>) {
         let windows = self
             .workspaces
             .spaces_for_output(output)
@@ -139,7 +147,45 @@ impl Shell {
         let current = self
             .active_space(output)
             .and_then(|workspace| self.app_on(workspace, seat));
-        neighbours(&self.use_order.sort(windows), current.as_ref())
+        (self.use_order.sort(windows), current)
+    }
+
+    /// The next older and the next newer application on `output`.
+    pub fn quick_switch_neighbours(
+        &self,
+        output: &Output,
+        seat: &Seat<State>,
+    ) -> (Option<CosmicSurface>, Option<CosmicSurface>) {
+        let (order, current) = self.apps_on(output, seat);
+        neighbours(&order, current.as_ref())
+    }
+
+    /// The last frame of `window`, for the place `side` beside the application on screen.
+    pub fn page(&self, window: &CosmicSurface, output: &Output, side: i32) -> Option<Page> {
+        let (location, geometry) = self.window_place(window)?;
+        let zone = layer_map_for_output(output).window_zone();
+        let dialogs = self
+            .workspaces
+            .spaces()
+            .filter(|workspace| workspace.window_place(window).is_some())
+            .flat_map(|workspace| workspace.mapped())
+            .map(|mapped| mapped.active_window())
+            .filter(|dialog| dialog != window && self.main_window(dialog) == *window)
+            .filter_map(|dialog| {
+                let (location, _) = self.window_place(&dialog)?;
+                let snapshot = Snapshot::of_hidden(&*dialog.wl_surface()?)?;
+                Some((snapshot, location.as_logical().to_f64()))
+            })
+            .collect();
+        Some(Page {
+            side,
+            snapshot: Snapshot::of_hidden(&*window.wl_surface()?),
+            location: location.as_logical().to_f64(),
+            geometry: geometry.as_logical().to_f64(),
+            dialogs,
+            fills_zone: geometry.size.w == zone.size.w && geometry.size.h == zone.size.h,
+            id: Id::new(),
+        })
     }
 }
 

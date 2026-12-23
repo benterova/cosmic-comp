@@ -21,6 +21,8 @@ use smithay::{
 
 /// Layer shell namespace of the home screen
 pub const NAMESPACE: &str = "cosmic-ext-tablet-home";
+/// Tells the home screen that the user has come back to it
+pub const RESET: &str = "cosmic-ext-tablet-home home";
 /// Shows all applications on the home screen
 pub const SHOW_APPS: &str = "cosmic-ext-tablet-home apps";
 
@@ -48,7 +50,7 @@ impl Shell {
 
     /// Whether the windows of `output` are not drawn. On their way home they still are.
     pub fn hides_windows(&self, output: &Output) -> bool {
-        self.at_home(output) && !self.motion.carries_app(output)
+        self.motion.draws_app(output) || self.at_home(output) && !self.motion.carries_app(output)
     }
 
     /// Whether the user sees the home screen, because there is no window or it is out of the way.
@@ -110,7 +112,8 @@ impl Shell {
                 .touch
                 .filter(|position| geometry.contains(*position))
                 .map(|position| (position - geometry.loc).as_logical());
-            self.motion.bring_app(&output, from);
+            self.motion
+                .bring_app(&output, &self.main_window(window), from);
         }
     }
 }

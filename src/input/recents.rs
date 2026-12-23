@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Touches and clicks in the row of open applications, and opening and leaving it.
+//!
+//! The row follows the finger from the first pixel, sideways as well as when a card is moved up
+//! and out. A tap opens an application; beside the cards it goes to the home screen, like a swipe
+//! up there or from the bottom edge.
+
+use super::swipe_up::SwipeUp;
+use crate::{
+    shell::{
+        CosmicSurface, SeatExt,
+        element::gesture::{AppLabel, ClearButton, EmptyText},
+        focus::target::KeyboardFocusTarget,
+        home,
+        motion::CLIENT_TIMEOUT,
+        recents::{Card, Hit},
+        tablet::{self, BAR_HEIGHT},
+    },
+    state::State,
+    utils::prelude::*,
+};
+use calloop::timer::{TimeoutAction, Timer};
+use cosmic_comp_config::EdgeSwipeAction;
+use smithay::{
+    backend::input::{InputTime, TouchSlot},
+    desktop::{WindowSurfaceType, layer_map_for_output},
+    input::Seat,
+    output::Output,
+    utils::{IsAlive, Logical, Point},
+    wayland::shell::wlr_layer::Layer,
+};
+use std::time::{Duration, Instant};
+
+/// A finger has decided on a direction after this many pixels.
+const AXIS_DISTANCE: f64 = 8.0;
+/// A swipe up beside the cards goes home when it is this long (part of the output height) or this
+/// fast (pixels per second).
+const HOME_DISTANCE: f64 = 0.12;
+const HOME_SPEED: f64 = 400.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Follows {
+    /// Not known yet. `stopped` is set if the finger has stopped a moving row.
+    Nothing { stopped: bool },
+    /// The row, which was at this position
+    Row(f64),
+    /// The card with this index
+    Card(usize),
+    /// All of it
+    All,
+}
+
+/// The finger or the pressed mouse button in the row
+#[derive(Debug)]
+pub struct RecentsTouch {
+    seat: Seat<State>,
+    output: Output,
+    /// `None` for the mouse
+    slot: Option<TouchSlot>,
+    start: Point<f64, Global>,
+    last: Point<f64, Global>,
+    hit: Hit,
+    follows: Follows,
+    /// Only for its speed
+    speed: SwipeUp,
+}
+
+impl State {
+    /// Open the row with the applications of `output`, or leave it if it is open already.
+    pub fn toggle_recents(&mut self, seat: &Seat<State>, output: &Output) {
+        if self.common.shell.read().motion.has_open_recents(output) {
+            self.leave_recents(seat, output);
+        } else {
+            self.open_recents(seat, output, (0.0, 0.0));
+        }
+    }
+
+    /// `velocity` is that of the finger that opens it, to the right and upwards in logical pixels
+    /// per second.
+    pub fn open_recents(&mut self, seat: &Seat<State>, output: &Output, velocity: (f64, f64)) {
+        let evlh = self.common.event_loop_handle.clone();
+        let mut shell = self.common.shell.write();
+        if shell.session_lock.is_some() {
+            return;
+        }
+        let theme = shell.theme().clone();
+        let (windows, current) = shell.apps_on(output, seat);
+        let cards = windows
+            .into_iter()
+            .filter_map(|window| {
+                let page = shell.page(&window, output, 0)?;
+                let label = AppLabel::for_app(
+                    &window.app_id(),
+                    window.title(),
+                    output,
+                    evlh.clone(),
+                    theme.clone(),
+                );
+                Some(Card::new(window, page, label))
+            })
+            .collect::<Vec<_>>();
+        let current = current.and_then(|c| cards.iter().position(|card| card.window == c));
+        let button = ClearButton::clear_all(output, evlh.clone(), theme.clone());
+        let empty = EmptyText::no_apps(output, evlh, theme);
+        shell.hide_windows(output);
+        shell
+            .motion
+            .show_recents(output, cards, current, velocity, (button, empty));
+        drop(shell);
+        // Nothing in it takes keys, and what is below must not get them.
+        Shell::set_focus(self, None, seat, None, false);
+        self.backend.schedule_render(output);
+    }
+
+    /// Go back to the application that was on screen, or to the home screen.
+    pub fn leave_recents(&mut self, seat: &Seat<State>, output: &Output) {
+        let shell = self.common.shell.read();
+        let origin = shell
+            .motion
+            .recents_on(output)
+            .and_then(|recents| recents.origin())
+            .filter(|window| window.alive() && shell.window_place(window).is_some())
+            .cloned();
+        drop(shell);
+        match origin {
+            Some(window) => self.open_app(&window, seat, output),
+            None => self.recents_home(seat, output, 0.0),
+        }
+    }
+
+    /// Go to the home screen. Without one, the last application comes back.
+    pub fn recents_home(&mut self, seat: &Seat<State>, output: &Output, velocity: f64) {
+        if !home::exists(output) {
+            let shell = self.common.shell.read();
+            let window = shell.motion.recents_on(output).and_then(|recents| {
+                let origin = recents.origin().filter(|window| window.alive());
+                origin.or_else(|| recents.window(0)).cloned()
+            });
+            drop(shell);
+            if let Some(window) = window {
+                self.open_app(&window, seat, output);
+                return;
+            }
+        }
+        let mut shell = self.common.shell.write();
+        shell.hide_windows(output);
+        if let Some(recents) = shell.motion.open_recents(output) {
+            recents.leave(velocity, Instant::now());
+        }
+        shell.motion.redraw();
+        let focus = shell.home_focus(output);
+        drop(shell);
+        Shell::set_focus(self, focus.as_ref(), seat, None, false);
+        self.reset_home(output);
+        self.backend.schedule_render(output);
+    }
+
+    /// The home screen shows up as the user expects it, whatever was open on it before.
+    pub fn reset_home(&mut self, output: &Output) {
+        if home::exists(output) {
+            self.spawn_command(home::RESET.into());
+        }
+    }
+
+    /// Bring `window` to the screen, from whichever workspace it is on.
+    pub fn open_app(&mut self, window: &CosmicSurface, seat: &Seat<State>, output: &Output) {
+        let mut shell = self.common.shell.write();
+        let handle = shell
+            .workspaces
+            .spaces()
+            .find(|workspace| workspace.window_place(window).is_some())
+            .map(|workspace| workspace.handle);
+        if let Some(handle) = handle {
+            let mut workspace_state = self.common.workspace_state.update();
+            shell.activate_at_once(output, &handle, &mut workspace_state);
+        }
+        let target = match shell.element_for_surface(window) {
+            Some(mapped) => KeyboardFocusTarget::Element(mapped.clone()),
+            None => KeyboardFocusTarget::Fullscreen(window.clone()),
+        };
+        drop(shell);
+        Shell::set_focus(self, Some(&target), seat, None, false);
+        self.backend.schedule_render(output);
+    }
+
+    /// Offer a press to the row. Returns `true` if it belongs to it.
+    pub fn recents_down(
+        &mut self,
+        seat: &Seat<State>,
+        output: &Output,
+        position: Point<f64, Global>,
+        slot: Option<TouchSlot>,
+        time: InputTime,
+    ) -> bool {
+        let now = Instant::now();
+        let mut shell = self.common.shell.write();
+        let config = &self.common.config.cosmic_conf.touch_edge_swipes;
+        let geometry = output.geometry().to_f64();
+        let point = (position - geometry.loc).as_logical();
+        if shell.session_lock.is_some() || is_covered(output, point) {
+            return false;
+        }
+        let zone = config.zone as f64;
+        let at_side = |distance: f64, action: &EdgeSwipeAction| {
+            slot.is_some() && config.enabled && distance < zone && *action != EdgeSwipeAction::None
+        };
+        let Some(recents) = shell.motion.open_recents(output) else {
+            return false;
+        };
+        if at_side(point.x, &config.left)
+            || at_side(geometry.size.w - point.x, &config.right)
+            || at_side(point.y, &config.top)
+        {
+            return false;
+        }
+        if self.common.recents_touch.is_some() {
+            // One finger is enough, but no other one gets through to what is below.
+            return true;
+        }
+        let stopped = recents.is_scrolling(now);
+        // Nothing is hit through the gesture bar, where a finger slides or goes up.
+        let hit = if point.y >= geometry.size.h - BAR_HEIGHT as f64 {
+            Hit::Bar
+        } else {
+            recents.hit(point, now)
+        };
+        if stopped {
+            recents.hold(now);
+        }
+        drop(shell);
+        seat.set_active_output(output);
+        self.common.recents_touch = Some(RecentsTouch {
+            seat: seat.clone(),
+            output: output.clone(),
+            slot,
+            start: position,
+            last: position,
+            hit,
+            follows: Follows::Nothing { stopped },
+            speed: SwipeUp::new(position, time),
+        });
+        true
+    }
+
+    /// Returns `true` if the motion belongs to the row.
+    pub fn recents_motion(
+        &mut self,
+        slot: Option<TouchSlot>,
+        position: Point<f64, Global>,
+        time: InputTime,
+    ) -> bool {
+        let Some(touch) = self
+            .common
+            .recents_touch
+            .as_mut()
+            .filter(|touch| touch.slot == slot)
+        else {
+            return false;
+        };
+        touch.last = position;
+        touch.speed.add(time, position, false);
+        let mut shell = self.common.shell.write();
+        let Some(recents) = shell.motion.open_recents(&touch.output) else {
+            return true;
+        };
+        let (dx, dy) = (position.x - touch.start.x, position.y - touch.start.y);
+        if matches!(touch.follows, Follows::Nothing { .. }) && dx.hypot(dy) >= AXIS_DISTANCE {
+            touch.follows = match touch.hit {
+                _ if dx.abs() >= dy.abs() => Follows::Row(recents.hold(Instant::now())),
+                Hit::Card(idx) => Follows::Card(idx),
+                _ => Follows::All,
+            };
+            // Without the way until here, so that nothing jumps
+            touch.start = position;
+        }
+        let (dx, dy) = (position.x - touch.start.x, position.y - touch.start.y);
+        match touch.follows {
+            Follows::Nothing { .. } => return true,
+            Follows::Row(start) => recents.scroll(start, dx),
+            Follows::Card(idx) => recents.lift(idx, dy),
+            Follows::All => recents.raise(dy),
+        }
+        shell.motion.redraw();
+        drop(shell);
+        self.backend.schedule_render(&touch.output);
+        true
+    }
+
+    /// Returns `true` if the release belongs to the row.
+    pub fn recents_up(&mut self, slot: Option<TouchSlot>, time: InputTime) -> bool {
+        let Some(touch) = self
+            .common
+            .recents_touch
+            .take_if(|touch| touch.slot == slot)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        let (sideways, upwards) = touch.speed.release_speed(time);
+        let (sideways, upwards) = (sideways * 1000.0, upwards * 1000.0);
+        let (seat, output) = (touch.seat, touch.output);
+        let mut shell = self.common.shell.write();
+        let Some(recents) = shell.motion.open_recents(&output) else {
+            return true;
+        };
+        let mut closing = Vec::new();
+        let mut open = None;
+        let mut goes_home = None;
+        match (touch.follows, touch.hit) {
+            (Follows::Nothing { stopped: true }, _) => recents.release(0.0, now),
+            (_, Hit::Card(idx)) if matches!(touch.follows, Follows::Nothing { .. }) => {
+                open = recents.window(idx).cloned();
+            }
+            (Follows::Nothing { .. }, Hit::ClearAll) => {
+                closing.extend(recents.windows().cloned());
+                for idx in 0..closing.len() {
+                    recents.close(idx, 0.0, now);
+                }
+            }
+            (Follows::Nothing { .. }, Hit::Bar) => {}
+            (Follows::Nothing { .. }, _) => goes_home = Some(0.0),
+            (Follows::Row(_), _) => recents.release(sideways, now),
+            (Follows::Card(idx), _) => {
+                if recents.drop(idx, upwards, now) {
+                    closing.extend(recents.window(idx).cloned());
+                }
+            }
+            (Follows::All, _) => {
+                let way = (touch.start.y - touch.last.y) / output.geometry().size.h as f64;
+                if way > 0.0 && upwards > HOME_SPEED || way > HOME_DISTANCE && upwards > -HOME_SPEED
+                {
+                    goes_home = Some(upwards);
+                } else {
+                    recents.lower(upwards, now);
+                }
+            }
+        }
+        shell.motion.redraw();
+        drop(shell);
+        if !closing.is_empty() {
+            for window in closing {
+                window.close();
+            }
+            self.watch_closing(&output);
+        }
+        if let Some(window) = open {
+            self.open_app(&window, &seat, &output);
+        }
+        if let Some(velocity) = goes_home {
+            self.recents_home(&seat, &output, velocity);
+        }
+        self.backend.schedule_render(&output);
+        true
+    }
+
+    pub fn recents_cancel(&mut self) {
+        let Some(touch) = self.common.recents_touch.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut shell = self.common.shell.write();
+        if let Some(recents) = shell.motion.open_recents(&touch.output) {
+            match touch.follows {
+                Follows::Row(_) | Follows::Nothing { .. } => recents.release(0.0, now),
+                Follows::Card(idx) => recents.lower_card(idx, now),
+                Follows::All => recents.lower(0.0, now),
+            }
+        }
+        shell.motion.redraw();
+        drop(shell);
+        self.backend.schedule_render(&touch.output);
+    }
+
+    /// The wheel or two fingers on a touchpad move the row by `distance` pixels. Returns `true` if
+    /// it is open.
+    pub fn recents_axis(&mut self, seat: &Seat<State>, distance: f64, steps: bool) -> bool {
+        let now = Instant::now();
+        let output = &seat.active_output();
+        let position = seat.get_pointer().unwrap().current_location().as_global();
+        if is_covered(
+            output,
+            (position - output.geometry().loc.to_f64()).as_logical(),
+        ) {
+            return false;
+        }
+        let mut shell = self.common.shell.write();
+        let Some(recents) = shell.motion.open_recents(output) else {
+            return false;
+        };
+        if steps {
+            recents.step(distance.signum(), now);
+        } else if distance != 0.0 {
+            let start = recents.hold(now);
+            recents.scroll(start, distance);
+        } else {
+            // The fingers are gone.
+            recents.release(0.0, now);
+        }
+        shell.motion.redraw();
+        drop(shell);
+        self.backend.schedule_render(output);
+        true
+    }
+
+    /// Look again when a window that was asked to close should be gone.
+    fn watch_closing(&self, output: &Output) {
+        let output = output.clone();
+        let _ = self.common.event_loop_handle.insert_source(
+            Timer::from_duration(CLIENT_TIMEOUT + Duration::from_millis(50)),
+            move |_, _, state| {
+                state.common.shell.read().motion.redraw();
+                state.backend.schedule_render(&output);
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    /// Keep the row in step with the windows. When the last one is gone, so is the row.
+    pub fn refresh_recents(&mut self) {
+        if !tablet::motion() {
+            return;
+        }
+        let mut shell = self.common.shell.write();
+        let Some(output) = shell.motion.recents_output() else {
+            return;
+        };
+        let places = shell
+            .motion
+            .recents_on(&output)
+            .into_iter()
+            .flat_map(|recents| recents.windows())
+            .filter(|window| window.alive() && shell.window_place(window).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(recents) = shell.motion.open_recents(&output) else {
+            return;
+        };
+        let was_empty = recents.is_empty();
+        let changed = recents.update(|window| places.contains(window), Instant::now());
+        let is_over = !was_empty && recents.is_empty();
+        if changed {
+            shell.motion.redraw();
+        }
+        let seat = shell.seats.last_active().clone();
+        drop(shell);
+        if changed {
+            // An index may point to another card now.
+            if (self.common.recents_touch.as_ref())
+                .is_some_and(|touch| matches!(touch.hit, Hit::Card(_)))
+            {
+                self.recents_cancel();
+            }
+            self.backend.schedule_render(&output);
+        }
+        if is_over {
+            self.recents_home(&seat, &output, 0.0);
+        }
+    }
+}
+
+/// Whether a surface of the shell is above the row at this point, for example the panel.
+fn is_covered(output: &Output, point: Point<f64, Logical>) -> bool {
+    let map = layer_map_for_output(output);
+    [Layer::Overlay, Layer::Top].into_iter().any(|layer| {
+        map.layers_on(layer).any(|surface| {
+            map.layer_geometry(surface).is_some_and(|geometry| {
+                surface
+                    .surface_under(point - geometry.loc.to_f64(), WindowSurfaceType::ALL)
+                    .is_some()
+            })
+        })
+    })
+}

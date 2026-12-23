@@ -369,6 +369,7 @@ fn refresh(state: &mut State) {
     }
 
     state.common.refresh();
+    state.refresh_recents();
     {
         let shell = state.common.shell.read();
         for seat in shell.seats.iter() {

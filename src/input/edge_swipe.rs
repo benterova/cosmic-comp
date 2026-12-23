@@ -17,11 +17,10 @@ use super::swipe_up::{SwipeUp, Target, tuning};
 use crate::{
     backend::render::gesture_bar::shows_fullscreen,
     shell::{
-        CosmicSurface, SeatExt,
+        SeatExt,
         element::gesture::BackArrow,
-        focus::target::KeyboardFocusTarget,
         home,
-        motion::{CLIENT_TIMEOUT, Page, Snapshot, Style},
+        motion::{CLIENT_TIMEOUT, Style},
         tablet::{self, BAR_HEIGHT},
     },
     state::State,
@@ -35,14 +34,12 @@ use cosmic_comp_config::{EdgeSwipeAction, TouchEdgeSwipeConfig};
 use cosmic_settings_config::shortcuts;
 use smithay::{
     backend::input::{InputTime, TouchSlot},
-    desktop::layer_map_for_output,
     input::{
         Seat,
         touch::{DownEvent, MotionEvent},
     },
     output::Output,
     utils::{Point, Rectangle, SERIAL_COUNTER},
-    wayland::seat::WaylandFocus,
 };
 use std::{
     collections::VecDeque,
@@ -263,18 +260,6 @@ pub struct EdgeSwipe {
     /// Runs out when the finger rests: before the swipe is recognized it becomes a normal touch,
     /// while something follows it it has paused
     hold_timer: Option<RegistrationToken>,
-}
-
-/// The last frame of `window`, to be shown beside the application on screen.
-fn page(shell: &Shell, window: &CosmicSurface, output: &Output, side: i32) -> Option<Page> {
-    let (location, geometry) = shell.window_place(window)?;
-    let zone = layer_map_for_output(output).window_zone();
-    Some(Page {
-        side,
-        snapshot: Snapshot::of_hidden(&*window.wl_surface()?),
-        location: location.as_logical().to_f64(),
-        fills_zone: geometry.size.w == zone.size.w && geometry.size.h == zone.size.h,
-    })
 }
 
 impl State {
@@ -562,7 +547,7 @@ impl State {
         if tablet::motion() {
             let pages = [(-1, older), (1, newer)]
                 .into_iter()
-                .filter_map(|(side, window)| page(&shell, &window?, &output, side))
+                .filter_map(|(side, window)| shell.page(&window?, &output, side))
                 .collect();
             shell.motion.slide(&output, offset);
             shell.motion.set_pages(pages);
@@ -585,37 +570,17 @@ impl State {
             _ => None,
         };
         let Some(next) = next else {
-            shell.motion.release_slide(None, velocity);
+            shell.motion.release_slide(0, None, velocity);
             return;
         };
         let left = shell
             .active_space(output)
             .and_then(|workspace| shell.app_on(workspace, seat))
-            .and_then(|window| page(&shell, &window, output, -side))
-            .unwrap_or(Page {
-                side: -side,
-                snapshot: None,
-                location: Point::default(),
-                fills_zone: false,
-            });
-        shell.motion.release_slide(Some(left), velocity);
-
-        let handle = shell
-            .workspaces
-            .spaces()
-            .find(|workspace| workspace.window_place(&next).is_some())
-            .map(|workspace| workspace.handle);
-        if let Some(handle) = handle {
-            let mut workspace_state = self.common.workspace_state.update();
-            shell.activate_at_once(output, &handle, &mut workspace_state);
-        }
-        let target = match shell.element_for_surface(&next) {
-            Some(mapped) => KeyboardFocusTarget::Element(mapped.clone()),
-            None => KeyboardFocusTarget::Fullscreen(next.clone()),
-        };
-        shell.use_order.browse_to(next);
+            .and_then(|window| shell.page(&window, output, -side));
+        shell.motion.release_slide(side, left, velocity);
+        shell.use_order.browse_to(next.clone());
         drop(shell);
-        Shell::set_focus(self, Some(&target), seat, None, false);
+        self.open_app(&next, seat, output);
     }
 
     /// Move what follows the finger to where the finger is.
@@ -705,6 +670,14 @@ impl State {
             shell
                 .motion
                 .move_app(&swipe.output, tracking.distance(), swipe.last.x - start);
+            if shell.motion.needs_main() {
+                // From now on its last frame moves, as it does in the overview.
+                let page = shell
+                    .active_space(&swipe.output)
+                    .and_then(|workspace| shell.app_on(workspace, &swipe.seat))
+                    .and_then(|window| shell.page(&window, &swipe.output, 0));
+                shell.motion.set_main(page);
+            }
         }
         drop(shell);
         self.backend.schedule_render(&swipe.output);
@@ -756,7 +729,7 @@ impl State {
             Follows::Home if paused => {
                 // There is nothing that could follow the finger.
                 swipe.tracking = None;
-                self.edge_swipe_overview(&seat);
+                self.edge_swipe_overview(&seat, &output, (0.0, 0.0));
             }
             Follows::App { .. } => {
                 let mut shell = self.common.shell.write();
@@ -765,7 +738,7 @@ impl State {
                         let (older, newer) = shell.quick_switch_neighbours(&output, &seat);
                         let pages = [(-1, older), (1, newer)]
                             .into_iter()
-                            .filter_map(|(side, window)| page(&shell, &window?, &output, side))
+                            .filter_map(|(side, window)| shell.page(&window?, &output, side))
                             .collect();
                         shell.motion.set_beside(pages);
                     }
@@ -781,7 +754,8 @@ impl State {
         }
     }
 
-    fn edge_swipe_overview(&mut self, seat: &Seat<State>) {
+    /// `velocity` is as for [`State::go_home`].
+    fn edge_swipe_overview(&mut self, seat: &Seat<State>, output: &Output, velocity: (f64, f64)) {
         let action = self
             .common
             .config
@@ -789,6 +763,11 @@ impl State {
             .touch_edge_swipes
             .bottom_hold
             .clone();
+        if action == EdgeSwipeAction::WorkspaceOverview && tablet::motion() {
+            self.open_recents(seat, output, velocity);
+            return;
+        }
+        self.edge_swipe_app_leaves(velocity.1 / output.geometry().size.h as f64);
         self.run_edge_swipe_action(action, seat, InputTime::now());
     }
 
@@ -886,10 +865,7 @@ impl State {
 
         let velocity = upwards / size.h;
         match target {
-            Target::Recents => {
-                self.edge_swipe_app_leaves(velocity);
-                self.edge_swipe_overview(&seat);
-            }
+            Target::Recents => self.edge_swipe_overview(&seat, &output, (sideways, upwards)),
             Target::Home => match self.edge_swipe_action(edge, &output) {
                 EdgeSwipeAction::Home => self.go_home(&seat, &output, (sideways, upwards)),
                 action => {
@@ -1000,6 +976,7 @@ impl State {
             self.run_edge_swipe_action(action, seat, InputTime::now());
         }
         Shell::set_focus(self, focus.as_ref(), seat, None, false);
+        self.reset_home(output);
         self.backend.schedule_render(output);
     }
 

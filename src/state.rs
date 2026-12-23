@@ -9,7 +9,9 @@ use crate::{
     },
     config::{CompOutputConfig, Config, ScreenFilter},
     dbus::DBusState,
-    input::{PointerFocusState, edge_swipe::EdgeSwipe, gestures::GestureState},
+    input::{
+        PointerFocusState, edge_swipe::EdgeSwipe, gestures::GestureState, recents::RecentsTouch,
+    },
     shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState},
     utils::prelude::OutputExt,
     wayland::{
@@ -251,6 +253,7 @@ pub struct Common {
 
     pub gesture_state: Option<GestureState>,
     pub edge_swipe: Option<EdgeSwipe>,
+    pub recents_touch: Option<RecentsTouch>,
     /// Fingers currently on touchscreens
     pub touch_points: u32,
 
@@ -798,6 +801,7 @@ impl State {
                 kiosk_exit_code: None,
                 gesture_state: None,
                 edge_swipe: None,
+                recents_touch: None,
                 touch_points: 0,
                 ei_seats: std::collections::HashMap::new(),
                 ei_keyboard_source: std::collections::HashMap::new(),
