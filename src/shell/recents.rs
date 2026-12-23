@@ -30,6 +30,10 @@ const LABEL_SPACE: f64 = 10.0;
 /// A closing window that is still there after this time gets its card back, for example because it
 /// asks to save something.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// After this time a card that was flicked away is nearly off the screen, and the others close the gap.
+const GAP_DELAY: Duration = Duration::from_millis(90);
+/// The same when all of them go. Nobody sees then how the row gets shorter.
+const GAP_DELAY_ALL: Duration = Duration::from_millis(400);
 /// Pixels per second
 const CLOSE_SPEED: f64 = 500.0;
 /// Part of its height a card has to be moved up to close it
@@ -58,8 +62,115 @@ impl Value {
         matches!(self, Value::Gliding(glide) if !glide.done(now))
     }
 
+    /// Where it is when it has settled
+    fn target(&self) -> f64 {
+        match self {
+            Value::Held(value) => *value,
+            Value::Gliding(glide) => glide.target(),
+        }
+    }
+
     fn glide_to(&mut self, to: f64, velocity: f64, now: Instant) {
         *self = Value::Gliding(Glide::new(self.get(now), to, velocity, now));
+    }
+}
+
+/// Where the cards are beside each other. The newest one has the index 0 and the place 0, and the
+/// place of any other one is the sum of the spaces before it. A card that goes away gives its space
+/// up, and takes it again if it comes back.
+#[derive(Debug)]
+struct Row {
+    /// How much of a place each card has, from 0 to 1
+    spaces: Vec<Value>,
+    /// Which place is in the middle. It grows when the cards move to the right.
+    position: Value,
+}
+
+impl Row {
+    fn new(count: usize, position: f64) -> Self {
+        Row {
+            spaces: vec![Value::Held(1.0); count],
+            position: Value::Held(position),
+        }
+    }
+
+    fn place(&self, idx: usize, now: Instant) -> f64 {
+        self.spaces[..idx].iter().map(|space| space.get(now)).sum()
+    }
+
+    /// The place when everything has settled
+    fn target_place(&self, idx: usize) -> f64 {
+        self.spaces[..idx].iter().map(Value::target).sum()
+    }
+
+    /// Whether the card is there to stay
+    fn stays(&self, idx: usize) -> bool {
+        self.spaces[idx].target() > 0.5
+    }
+
+    fn staying(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self.spaces.len()).filter(|idx| self.stays(*idx))
+    }
+
+    /// The last place
+    fn last(&self) -> f64 {
+        self.staying().count().saturating_sub(1) as f64
+    }
+
+    /// The card that is in the middle when everything has settled
+    fn middle(&self) -> Option<usize> {
+        let position = self.position.target();
+        let distance = |idx: &usize| (self.target_place(*idx) - position).abs();
+        self.staying()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    }
+
+    /// Bring the card with this index to the middle, unless a finger holds the row.
+    fn center(&mut self, idx: usize, delay: Duration, now: Instant) {
+        let target = self.target_place(idx);
+        let Value::Gliding(glide) = self.position else {
+            return;
+        };
+        if glide.target() == target {
+            return;
+        }
+        // What moves already must not stop in between.
+        let (velocity, start) = match glide.done(now) || *glide.start() > now {
+            true => (0.0, now + delay),
+            false => (glide.velocity(now), now),
+        };
+        self.position = Value::Gliding(Glide::new(glide.value(now), target, velocity, start));
+    }
+
+    /// A card goes away. The older ones close the gap, or the newer ones if it was the oldest.
+    fn give_up(&mut self, idx: usize, delay: Duration, now: Instant) {
+        if !self.stays(idx) {
+            return;
+        }
+        let middle = self.middle();
+        let space = self.spaces[idx].get(now);
+        self.spaces[idx] = Value::Gliding(Glide::new(space, 0.0, 0.0, now + delay));
+        let next = match middle.filter(|middle| *middle != idx) {
+            Some(middle) => Some(middle),
+            None => {
+                let older = self.staying().find(|other| *other > idx);
+                older.or_else(|| self.staying().rfind(|other| *other < idx))
+            }
+        };
+        if let Some(next) = next {
+            self.center(next, delay, now);
+        }
+    }
+
+    /// A card that went away gets its space again. It is in the middle then if `centered` is set.
+    fn take_back(&mut self, idx: usize, centered: bool, now: Instant) {
+        let middle = self.middle().filter(|_| !centered).unwrap_or(idx);
+        self.spaces[idx].glide_to(1.0, 0.0, now);
+        self.center(middle, Duration::ZERO, now);
+    }
+
+    fn glides(&self, now: Instant) -> bool {
+        self.position.glides(now) || self.spaces.iter().any(|space| space.glides(now))
     }
 }
 
@@ -72,8 +183,15 @@ pub struct Card {
     lift: Value,
     /// Set when the window was asked to close
     closing: Option<Instant>,
-    /// How far it is beside its place, in cards, after another one has gone
-    shift: Value,
+    /// How far from the middle it was when it went away, in places. It leaves there, while the others
+    /// move.
+    left_at: Option<f64>,
+    /// Its window is gone, so the card only waits for the motion to end.
+    gone: bool,
+    /// Whether it fades away in its place, because its window closed without a finger
+    fades: bool,
+    /// Not drawn, because another card shows its window now
+    hidden: bool,
 }
 
 impl Card {
@@ -84,7 +202,10 @@ impl Card {
             label,
             lift: Value::Held(0.0),
             closing: None,
-            shift: Value::Held(0.0),
+            left_at: None,
+            gone: false,
+            fades: false,
+            hidden: false,
         }
     }
 }
@@ -92,8 +213,8 @@ impl Card {
 #[derive(Debug, Clone, Copy)]
 enum Phase {
     Open,
-    /// The card in the middle grows to the whole screen.
-    Opening(Glide),
+    /// The card with this index grows to the whole screen.
+    Opening(Glide, usize),
     /// All of them go away.
     Leaving(Glide),
 }
@@ -133,8 +254,9 @@ pub struct Recents {
     pub output: Output,
     /// Last used first
     cards: Vec<Card>,
-    /// Which card is in the middle. It grows when the cards move to the right.
-    position: Value,
+    row: Row,
+    /// When a finger moved the row or closed a card
+    touched: Instant,
     arrival: Arrival,
     phase: Phase,
     /// Where the row was when the phase began
@@ -216,8 +338,9 @@ impl Recents {
         let mut recents = Recents {
             output: output.clone(),
             origin: from.and_then(|_| Some(cards.get(current)?.window.clone())),
+            row: Row::new(cards.len(), current as f64),
             cards,
-            position: Value::Held(current as f64),
+            touched: now,
             arrival: Arrival {
                 from: start,
                 x: Glide::new(start.offset.x, 0.0, velocity.0.clamp(-3000.0, 3000.0), now),
@@ -239,17 +362,13 @@ impl Recents {
         };
         // The finger may have moved another one to the middle.
         let nearest = (current as f64 + start.offset.x / recents.page()).round();
-        let nearest = nearest.clamp(0.0, recents.last());
-        recents.position.glide_to(nearest, 0.0, now);
+        let nearest = nearest.clamp(0.0, recents.row.last());
+        recents.row.position.glide_to(nearest, 0.0, now);
         recents
     }
 
     fn size(&self) -> Size<i32, Logical> {
         self.output.geometry().size.as_logical()
-    }
-
-    fn last(&self) -> f64 {
-        self.cards.len().saturating_sub(1) as f64
     }
 
     /// The distance from one card to the next
@@ -267,7 +386,7 @@ impl Recents {
                 offset: Point::new(arrival.x.value(now), arrival.y.value(now)),
                 ..arrival.from.towards(&rest, arrival.progress.value(now))
             },
-            Phase::Opening(glide) => {
+            Phase::Opening(glide, _) => {
                 let full = Placement {
                     center: rest.center,
                     ..Placement::REST
@@ -290,21 +409,46 @@ impl Recents {
         place
     }
 
+    /// How far a card is to the right of the middle, in places
+    fn side(&self, idx: usize, now: Instant) -> f64 {
+        let middle = match self.phase {
+            Phase::Opening(_, opening) => self.row.place(opening, now),
+            _ => self.row.position.get(now),
+        };
+        middle - self.row.place(idx, now)
+    }
+
+    /// Let the others close the gap that a card leaves.
+    fn give_up(&mut self, idx: usize, delay: Duration, now: Instant) {
+        if self.row.stays(idx) {
+            self.cards[idx].left_at = Some(self.side(idx, now));
+            self.row.give_up(idx, delay, now);
+        }
+    }
+
     fn placement(&self, idx: usize, base: &Placement, now: Instant) -> Placement {
         let card = &self.cards[idx];
-        let side = self.position.get(now) - idx as f64 + card.shift.get(now);
+        let side = card.left_at.unwrap_or_else(|| self.side(idx, now));
         let mut placement = beside(base, side, self.size().w as f64);
         placement.offset.y += card.lift.get(now);
+        if card.fades {
+            let openness = self.row.spaces[idx].get(now).clamp(0.0, 1.0);
+            placement.scale *= 0.8 + 0.2 * openness;
+            placement.alpha *= openness as f32;
+        }
         placement
+    }
+
+    /// Where a card is when everything has settled
+    fn settled_placement(&self, idx: usize, base: &Placement) -> Placement {
+        let side = self.row.position.target() - self.row.target_place(idx);
+        beside(base, side, self.size().w as f64)
     }
 
     /// The windows that are on screen when the row has settled
     pub fn near_middle(&self) -> impl Iterator<Item = &CosmicSurface> {
-        let middle = match self.position {
-            Value::Held(position) => position,
-            Value::Gliding(glide) => glide.target(),
-        };
-        let near = move |idx: usize| (idx as f64 - middle).abs() <= 1.0;
+        let middle = self.row.position.target();
+        let near = move |idx: usize| (self.row.target_place(idx) - middle).abs() <= 1.0;
         (self.cards.iter().enumerate())
             .filter(move |(idx, _)| near(*idx))
             .map(|(_, card)| &card.window)
@@ -321,6 +465,7 @@ impl Recents {
         self.cards
             .iter()
             .enumerate()
+            .filter(|(_, card)| !card.hidden)
             .filter_map(move |(idx, card)| {
                 let placement = self.placement(idx, &base, now);
                 self.is_visible(&placement).then_some((card, placement))
@@ -364,7 +509,7 @@ impl Recents {
         let rest = rest(size);
         let height = size.h as f64;
         let bottom = height * (0.5 + rest.scale / 2.0) + rest.offset.y;
-        let count = self.cards.iter().filter(|c| c.closing.is_none()).count();
+        let count = self.row.staying().count();
         let buttons = &self.buttons;
         let shown = match count {
             0 => vec![],
@@ -372,7 +517,7 @@ impl Recents {
             1 => vec![(Hit::ClearAll, &buttons.clear_all)],
             // Two that share the screen already
             _ if self
-                .middle(now)
+                .middle()
                 .is_some_and(|card| card.page.pictures.len() > 1) =>
             {
                 vec![(Hit::ClearAll, &buttons.clear_all)]
@@ -397,17 +542,15 @@ impl Recents {
         })
     }
 
-    fn middle(&self, now: Instant) -> Option<&Card> {
-        let idx = self.position.get(now).round().clamp(0.0, self.last());
-        self.cards.get(idx as usize)
+    fn middle(&self) -> Option<&Card> {
+        self.cards.get(self.row.middle()?)
     }
 
     /// The card in the middle gets another application beside it, which has to be chosen.
     pub fn choose_second(&mut self, now: Instant) {
         self.stop_choosing(now);
-        let middle = self.position.get(now).round().clamp(0.0, self.last()) as usize;
         let lift = -0.05 * self.size().h as f64;
-        if let Some(card) = self.cards.get_mut(middle) {
+        if let Some(card) = (self.row.middle()).and_then(|idx| self.cards.get_mut(idx)) {
             // It is seen that this one is chosen.
             card.lift.glide_to(lift, 0.0, now);
             self.choosing = Some(card.window.clone());
@@ -457,27 +600,27 @@ impl Recents {
             Phase::Open => {
                 !(arrival.x.done(now) && arrival.y.done(now) && arrival.progress.done(now))
             }
-            Phase::Opening(glide) | Phase::Leaving(glide) => !glide.done(now),
+            Phase::Opening(glide, _) | Phase::Leaving(glide) => !glide.done(now),
         };
         phase
             || !self.openness.done(now)
-            || self.position.glides(now)
+            || self.row.glides(now)
             || self.raise.glides(now)
-            || (self.cards.iter()).any(|card| card.lift.glides(now) || card.shift.glides(now))
+            || (self.cards.iter()).any(|card| card.lift.glides(now))
     }
 
     /// Whether it glides or a finger holds it.
     pub fn moves(&self, now: Instant) -> bool {
         let held = |value: &Value| matches!(value, Value::Held(at) if *at != 0.0);
         self.glides(now)
-            || matches!(self.position, Value::Held(_))
+            || matches!(self.row.position, Value::Held(_))
             || held(&self.raise)
             || self.cards.iter().any(|card| held(&card.lift))
     }
 
     /// Whether it has opened a window or gone away and is not needed any more.
     pub fn is_over(&self, now: Instant) -> bool {
-        matches!(self.phase, Phase::Opening(glide) | Phase::Leaving(glide) if glide.done(now))
+        matches!(self.phase, Phase::Opening(glide, _) | Phase::Leaving(glide) if glide.done(now))
     }
 
     pub fn hit(&self, point: Point<f64, Logical>, now: Instant) -> Hit {
@@ -489,12 +632,23 @@ impl Recents {
             }
         }
         let base = self.base(now);
-        (0..self.cards.len())
-            .find(|idx| {
-                let placement = self.placement(*idx, &base, now);
-                window_on_screen(&self.cards[*idx].page, &placement).contains(point)
+        let is_at = |idx: &usize, placement: Placement| {
+            window_on_screen(&self.cards[*idx].page, &placement).contains(point)
+        };
+        // The next card may still be on its way into the gap when a finger closes one after another.
+        let closes_gap = self.row.spaces.iter().any(|space| space.glides(now));
+        (self.row.staying())
+            .find(|idx| is_at(idx, self.placement(*idx, &base, now)))
+            .or_else(|| {
+                (self.row.staying())
+                    .find(|idx| closes_gap && is_at(idx, self.settled_placement(*idx, &base)))
             })
             .map_or(Hit::Nothing, Hit::Card)
+    }
+
+    /// The index of the card of `window`, unless it goes away
+    pub fn index_of(&self, window: &CosmicSurface) -> Option<usize> {
+        (self.row.staying()).find(|idx| self.cards[*idx].window == *window)
     }
 
     pub fn window(&self, idx: usize) -> Option<&CosmicSurface> {
@@ -502,7 +656,9 @@ impl Recents {
     }
 
     pub fn windows(&self) -> impl DoubleEndedIterator<Item = &CosmicSurface> {
-        self.cards.iter().map(|card| &card.window)
+        (self.cards.iter())
+            .filter(|card| !card.gone)
+            .map(|card| &card.window)
     }
 
     pub fn origin(&self) -> Option<&CosmicSurface> {
@@ -511,40 +667,46 @@ impl Recents {
 
     /// Whether the row still moves noticeably, so that a finger stops it.
     pub fn is_scrolling(&self, now: Instant) -> bool {
-        matches!(self.position, Value::Gliding(glide)
+        matches!(self.row.position, Value::Gliding(glide)
             if !glide.done(now) && glide.velocity(now).abs() > 0.5)
     }
 
     /// Go to the next card, to the older ones for a positive `side`.
     pub fn step(&mut self, side: f64, now: Instant) {
-        let position = match self.position {
-            Value::Held(position) => position,
-            Value::Gliding(glide) => glide.target(),
-        };
-        let target = (position.round() + side).clamp(0.0, self.last());
-        self.position.glide_to(target, 0.0, now);
+        let position = self.row.position.target();
+        let target = (position.round() + side).clamp(0.0, self.row.last());
+        self.touched = now;
+        self.row.position.glide_to(target, 0.0, now);
     }
 
     /// Hold the row where it is. Returns where that is.
     pub fn hold(&mut self, now: Instant) -> f64 {
-        let position = self.position.get(now);
-        self.position = Value::Held(position);
+        let position = self.row.position.get(now);
+        self.row.position = Value::Held(position);
+        self.touched = now;
         position
     }
 
     /// The finger has moved the row by `distance` pixels since it was at `start`.
     pub fn scroll(&mut self, start: f64, distance: f64) {
-        self.position = Value::Held(resist(start + distance / self.page(), self.last()));
+        self.row.position = Value::Held(resist(start + distance / self.page(), self.row.last()));
     }
 
     /// Let go of the row. `velocity` is in pixels per second.
     pub fn release(&mut self, velocity: f64, now: Instant) {
         let flicked = velocity.abs() > FLICK_SPEED;
         let velocity = velocity / self.page();
-        let position = self.position.get(now);
-        let target = settle(position, velocity, flicked, self.last());
+        let position = self.row.position.get(now);
+        let target = settle(position, velocity, flicked, self.row.last());
         let glide = Glide::soft(position, target, velocity, now, (target - position).abs());
-        self.position = Value::Gliding(glide);
+        self.row.position = Value::Gliding(glide);
+    }
+
+    /// Let the row settle if a finger has stopped it and does something else now.
+    pub fn settle(&mut self, now: Instant) {
+        if matches!(self.row.position, Value::Held(_)) {
+            self.release(0.0, now);
+        }
     }
 
     /// A finger moves a card up or down.
@@ -580,6 +742,16 @@ impl Recents {
             let velocity = velocity.clamp(0.0, 6000.0);
             card.lift.glide_to(-(size.h as f64), -velocity, now);
             card.closing = Some(now);
+            self.touched = now;
+            self.give_up(idx, GAP_DELAY, now);
+        }
+    }
+
+    /// Send all cards away, whose windows were asked to close.
+    pub fn close_all(&mut self, now: Instant) {
+        for idx in 0..self.cards.len() {
+            self.give_up(idx, GAP_DELAY_ALL, now);
+            self.close(idx, 0.0, now);
         }
     }
 
@@ -601,46 +773,63 @@ impl Recents {
     /// Remove the cards of the windows that are gone, and bring those back that do not close.
     pub fn update(&mut self, has_window: impl Fn(&CosmicSurface) -> bool, now: Instant) -> bool {
         let mut changed = false;
-        for card in &mut self.cards {
-            if card
-                .closing
-                .is_some_and(|at| now.duration_since(at) > CLOSE_TIMEOUT)
+        let mut centered = false;
+        for idx in 0..self.cards.len() {
+            let card = &mut self.cards[idx];
+            if card.gone {
+                continue;
+            }
+            if !card.window.alive() || !has_window(&card.window) {
+                card.gone = true;
+                card.fades = card.closing.is_none();
+                if self.choosing.as_ref() == Some(&card.window) {
+                    self.choosing = None;
+                }
+                self.give_up(idx, Duration::ZERO, now);
+                changed = true;
+            } else if let Some(at) = card.closing
+                && now.duration_since(at) > CLOSE_TIMEOUT
             {
                 card.closing = None;
+                card.left_at = None;
                 card.lift.glide_to(0.0, 0.0, now);
+                // Show what did not close, unless the user has gone on since.
+                let to_middle = at >= self.touched && !centered;
+                centered |= to_middle;
+                self.row.take_back(idx, to_middle, now);
                 changed = true;
             }
         }
         let size = self.size();
         // Then nothing of a card is on screen.
         let outside = -(rest(size).offset.y + size.h as f64 * (1.0 + rest(size).scale) / 2.0);
-        while let Some(idx) = self.cards.iter().position(|card| {
-            let gone = !card.window.alive() || !has_window(&card.window);
-            let flies = card.closing.is_some() && card.lift.glides(now);
-            gone && !(flies && card.lift.get(now) > outside)
-        }) {
-            self.remove(idx, now);
-            changed = true;
+        // As long as other cards close the gap, it is still needed for their places.
+        let is_last = self.row.staying().next().is_none();
+        for idx in (0..self.cards.len()).rev() {
+            let card = &self.cards[idx];
+            let settled = !self.row.spaces[idx].glides(now);
+            let flies = !card.fades && card.lift.glides(now) && card.lift.get(now) > outside;
+            if card.gone && !flies && (settled || is_last && !card.fades) {
+                self.cards.remove(idx);
+                self.row.spaces.remove(idx);
+                changed = true;
+            }
         }
         changed
     }
 
-    fn remove(&mut self, idx: usize, now: Instant) {
-        self.cards.remove(idx);
-        // The older ones close the gap.
-        for card in &mut self.cards[idx..] {
-            let shift = card.shift.get(now) - 1.0;
-            card.shift = Value::Gliding(Glide::new(shift, 0.0, 0.0, now));
-        }
-        if self.position.get(now) > self.last() {
-            self.position.glide_to(self.last(), 0.0, now);
-        }
+    /// Whether cards wait for the end of their motion before they are removed.
+    pub fn has_gone_cards(&self) -> bool {
+        self.cards.iter().any(|card| card.gone)
     }
 
     /// The first window now shares the output with the second one, and its card shows both.
     pub fn pair(&mut self, [first, second]: [&CosmicSurface; 2], page: Page, now: Instant) {
         if let Some(idx) = self.cards.iter().position(|card| card.window == *second) {
-            self.remove(idx, now);
+            let card = &mut self.cards[idx];
+            card.gone = true;
+            card.hidden = true;
+            self.give_up(idx, Duration::ZERO, now);
         }
         if let Some(card) = self.cards.iter_mut().find(|card| card.window == *first) {
             card.page = page;
@@ -649,16 +838,15 @@ impl Recents {
 
     /// Let the card of `window` grow to the whole screen. Returns `false` if it has none.
     pub fn open(&mut self, window: &CosmicSurface, now: Instant) -> bool {
-        let Some(idx) = self.cards.iter().position(|card| card.window == *window) else {
+        let has_card = |card: &Card| card.window == *window && !card.gone;
+        let Some(idx) = self.cards.iter().position(has_card) else {
             return false;
         };
         let base = self.base(now);
         self.from = self.placement(idx, &base, now);
-        let card = &mut self.cards[idx];
-        card.lift = Value::Held(0.0);
-        card.shift = Value::Held(0.0);
-        self.position = Value::Held(idx as f64);
-        self.phase = Phase::Opening(Glide::new(0.0, 1.0, 0.0, now));
+        self.cards[idx].lift = Value::Held(0.0);
+        self.cards[idx].left_at = None;
+        self.phase = Phase::Opening(Glide::new(0.0, 1.0, 0.0, now), idx);
         self.close_chrome(now);
         true
     }
@@ -676,9 +864,8 @@ impl Recents {
 
     /// The application that is growing to the whole screen
     pub fn take_opening(mut self) -> Option<Page> {
-        let idx = match (self.phase, self.position) {
-            (Phase::Opening(_), Value::Held(position)) => position as usize,
-            _ => return None,
+        let Phase::Opening(_, idx) = self.phase else {
+            return None;
         };
         (idx < self.cards.len()).then(|| self.cards.swap_remove(idx).page)
     }
@@ -738,5 +925,116 @@ mod tests {
         assert!((-0.18..0.0).contains(&resist(-1.0, 3.0)));
         assert!((3.0..3.18).contains(&resist(4.0, 3.0)));
         assert!(resist(0.5, 0.0) < 0.18);
+    }
+
+    const SETTLED: Duration = Duration::from_secs(1);
+
+    /// A row at rest with this card in the middle
+    fn row(count: usize, middle: f64, now: Instant) -> Row {
+        let mut row = Row::new(count, middle);
+        row.position = Value::Gliding(Glide::new(middle, middle, 0.0, now - SETTLED));
+        row
+    }
+
+    /// How far each card is from the middle
+    fn sides(row: &Row, now: Instant) -> Vec<f64> {
+        let position = row.position.get(now);
+        (0..row.spaces.len())
+            .map(|idx| position - row.place(idx, now))
+            .collect()
+    }
+
+    #[test]
+    fn another_card_fills_the_gap() {
+        let now = Instant::now();
+        // The newest, one in between, and the oldest one, with the card that is in the middle then
+        for (closed, next) in [(0, 1), (1, 2), (2, 1)] {
+            let mut row = row(3, closed as f64, now);
+            let before = sides(&row, now);
+            row.give_up(closed, GAP_DELAY, now);
+            assert_eq!(row.middle(), Some(next));
+            assert_eq!(row.last(), 1.0);
+            // The gap closes once the card is on its way out, without a jump.
+            assert_eq!(sides(&row, now + GAP_DELAY), before);
+            let mut distance = before[next].abs();
+            for ms in (0..600).step_by(16) {
+                let next = sides(&row, now + GAP_DELAY + Duration::from_millis(ms))[next].abs();
+                assert!(
+                    next <= distance && distance - next < 0.35,
+                    "{distance} {next}"
+                );
+                distance = next;
+            }
+            assert_eq!(distance, 0.0);
+            assert!(!row.glides(now + SETTLED));
+            // Nothing moves when the card is removed at last.
+            let mut after = sides(&row, now + SETTLED);
+            after.remove(closed);
+            row.spaces.remove(closed);
+            assert_eq!(sides(&row, now + SETTLED), after);
+        }
+    }
+
+    #[test]
+    fn the_middle_stays_if_a_card_beside_it_goes() {
+        let now = Instant::now();
+        for closed in [0, 2] {
+            let mut row = row(3, 1.0, now);
+            row.give_up(closed, Duration::ZERO, now);
+            assert_eq!(row.middle(), Some(1));
+            for ms in (0..600).step_by(16) {
+                let side = sides(&row, now + Duration::from_millis(ms))[1];
+                assert!(side.abs() < 1e-3, "{side}");
+            }
+        }
+    }
+
+    #[test]
+    fn several_cards_go_in_a_row() {
+        let start = Instant::now();
+        let mut row = row(5, 1.0, start);
+        for (ms, closed, next) in [(0, 1, 2), (150, 2, 3), (300, 3, 4), (450, 4, 0)] {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(row.middle(), Some(closed));
+            row.give_up(closed, GAP_DELAY, now);
+            assert_eq!(row.middle(), Some(next));
+        }
+        let end = start + Duration::from_millis(450) + SETTLED;
+        assert_eq!(sides(&row, end)[0], 0.0);
+        row.give_up(0, GAP_DELAY, end);
+        assert_eq!(row.middle(), None);
+        assert_eq!(row.last(), 0.0);
+    }
+
+    #[test]
+    fn a_card_that_does_not_close_comes_back() {
+        let now = Instant::now();
+        let later = now + SETTLED;
+        for closed in 0..3 {
+            let mut row = row(3, closed as f64, now);
+            row.give_up(closed, GAP_DELAY, now);
+            let next = row.middle().unwrap();
+            row.take_back(closed, true, later);
+            let sides_then = sides(&row, later + SETTLED);
+            assert_eq!(sides_then[closed], 0.0);
+            assert_eq!((sides_then[0] - sides_then[2]).abs(), 2.0);
+            // If the user has gone on, what is in the middle stays there.
+            let mut row = self::row(3, closed as f64, now);
+            row.give_up(closed, GAP_DELAY, now);
+            row.take_back(closed, false, later);
+            assert_eq!(row.middle(), Some(next));
+            assert_eq!(sides(&row, later + SETTLED)[next], 0.0);
+        }
+    }
+
+    #[test]
+    fn a_finger_keeps_the_row() {
+        let now = Instant::now();
+        let mut row = row(3, 2.0, now);
+        row.position = Value::Held(1.8);
+        row.give_up(2, Duration::ZERO, now);
+        assert_eq!(row.position.get(now + SETTLED), 1.8);
+        // It settles within what is left when it is let go.
+        assert_eq!(settle(1.8, 0.0, false, row.last()), 1.0);
     }
 }

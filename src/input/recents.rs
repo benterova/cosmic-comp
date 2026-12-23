@@ -46,8 +46,8 @@ enum Follows {
     Nothing { stopped: bool },
     /// The row, which was at this position
     Row(f64),
-    /// The card with this index
-    Card(usize),
+    /// The card that was hit
+    Card,
     /// All of it
     All,
 }
@@ -62,6 +62,8 @@ pub struct RecentsTouch {
     start: Point<f64, Global>,
     last: Point<f64, Global>,
     hit: Hit,
+    /// The window of the card that was hit. Its index changes when another card goes.
+    window: Option<CosmicSurface>,
     follows: Follows,
     /// Only for its speed
     speed: SwipeUp,
@@ -141,7 +143,7 @@ impl State {
             let shell = self.common.shell.read();
             let window = shell.motion.recents_on(output).and_then(|recents| {
                 let origin = recents.origin().filter(|window| window.alive());
-                origin.or_else(|| recents.window(0)).cloned()
+                origin.or_else(|| recents.windows().next()).cloned()
             });
             drop(shell);
             if let Some(window) = window {
@@ -235,6 +237,10 @@ impl State {
         } else {
             recents.hit(point, now)
         };
+        let window = match hit {
+            Hit::Card(idx) => recents.window(idx).cloned(),
+            _ => None,
+        };
         if stopped {
             recents.hold(now);
         }
@@ -247,6 +253,7 @@ impl State {
             start: position,
             last: position,
             hit,
+            window,
             follows: Follows::Nothing { stopped },
             speed: SwipeUp::new(position, time),
         });
@@ -278,9 +285,12 @@ impl State {
         if matches!(touch.follows, Follows::Nothing { .. }) && dx.hypot(dy) >= AXIS_DISTANCE {
             touch.follows = match touch.hit {
                 _ if dx.abs() >= dy.abs() => Follows::Row(recents.hold(Instant::now())),
-                Hit::Card(idx) => Follows::Card(idx),
+                Hit::Card(_) => Follows::Card,
                 _ => Follows::All,
             };
+            if !matches!(touch.follows, Follows::Row(_)) {
+                recents.settle(Instant::now());
+            }
             // Without the way until here, so that nothing jumps
             touch.start = position;
         }
@@ -288,7 +298,11 @@ impl State {
         match touch.follows {
             Follows::Nothing { .. } => return true,
             Follows::Row(start) => recents.scroll(start, dx),
-            Follows::Card(idx) => recents.lift(idx, dy),
+            Follows::Card => {
+                if let Some(idx) = touch.window.as_ref().and_then(|w| recents.index_of(w)) {
+                    recents.lift(idx, dy);
+                }
+            }
             Follows::All => recents.raise(dy),
         }
         shell.motion.redraw();
@@ -320,8 +334,8 @@ impl State {
         let mut goes_home = None;
         match (touch.follows, touch.hit) {
             (Follows::Nothing { stopped: true }, _) => recents.release(0.0, now),
-            (_, Hit::Card(idx)) if matches!(touch.follows, Follows::Nothing { .. }) => {
-                let window = recents.window(idx).cloned();
+            (Follows::Nothing { .. }, Hit::Card(_)) => {
+                let window = touch.window.filter(|w| recents.index_of(w).is_some());
                 match recents.stop_choosing(now) {
                     Some(first) => {
                         pair = window.filter(|second| *second != first).map(|w| (first, w));
@@ -331,9 +345,7 @@ impl State {
             }
             (Follows::Nothing { .. }, Hit::ClearAll) => {
                 closing.extend(recents.windows().cloned());
-                for idx in 0..closing.len() {
-                    recents.close(idx, 0.0, now);
-                }
+                recents.close_all(now);
             }
             (Follows::Nothing { .. }, Hit::SplitScreen) => recents.choose_second(now),
             (Follows::Nothing { .. }, Hit::Bar) => {}
@@ -342,9 +354,12 @@ impl State {
             (Follows::Nothing { .. }, Hit::Choosing) => {}
             (Follows::Nothing { .. }, _) => goes_home = Some(0.0),
             (Follows::Row(_), _) => recents.release(sideways, now),
-            (Follows::Card(idx), _) => {
-                if recents.drop(idx, upwards, now) {
-                    closing.extend(recents.window(idx).cloned());
+            (Follows::Card, _) => {
+                if let Some(window) = touch.window
+                    && let Some(idx) = recents.index_of(&window)
+                    && recents.drop(idx, upwards, now)
+                {
+                    closing.push(window);
                 }
             }
             (Follows::All, _) => {
@@ -392,7 +407,11 @@ impl State {
         if let Some(recents) = shell.motion.open_recents(&touch.output) {
             match touch.follows {
                 Follows::Row(_) | Follows::Nothing { .. } => recents.release(0.0, now),
-                Follows::Card(idx) => recents.lower_card(idx, now),
+                Follows::Card => {
+                    if let Some(idx) = touch.window.as_ref().and_then(|w| recents.index_of(w)) {
+                        recents.lower_card(idx, now);
+                    }
+                }
                 Follows::All => recents.lower(0.0, now),
             }
         }
@@ -434,9 +453,14 @@ impl State {
 
     /// Look again when a window that was asked to close should be gone.
     fn watch_closing(&self, output: &Output) {
+        self.look_again(output, CLIENT_TIMEOUT + Duration::from_millis(50));
+    }
+
+    /// Nothing else may wake the event loop when a window is gone and the row rests.
+    fn look_again(&self, output: &Output, after: Duration) {
         let output = output.clone();
         let _ = self.common.event_loop_handle.insert_source(
-            Timer::from_duration(CLIENT_TIMEOUT + Duration::from_millis(50)),
+            Timer::from_duration(after),
             move |_, _, state| {
                 state.common.shell.read().motion.redraw();
                 state.backend.schedule_render(&output);
@@ -468,19 +492,26 @@ impl State {
         let was_empty = recents.is_empty();
         let changed = recents.update(|window| places.contains(window), Instant::now());
         let is_over = !was_empty && recents.is_empty();
+        let waits = recents.has_gone_cards();
+        let touched = (self.common.recents_touch.as_ref()).and_then(|touch| touch.window.as_ref());
+        let lost_touch = touched.is_some_and(|window| recents.index_of(window).is_none());
         if changed {
             shell.motion.redraw();
         }
         let seat = shell.seats.last_active().clone();
         drop(shell);
         if changed {
-            // An index may point to another card now.
-            if (self.common.recents_touch.as_ref())
-                .is_some_and(|touch| matches!(touch.hit, Hit::Card(_)))
+            // The card under the finger has gone. A finger that moves the row goes on.
+            if lost_touch
+                && (self.common.recents_touch.as_ref())
+                    .is_some_and(|touch| !matches!(touch.follows, Follows::Row(_)))
             {
                 self.recents_cancel();
             }
             self.backend.schedule_render(&output);
+        }
+        if waits {
+            self.look_again(&output, Duration::from_millis(100));
         }
         if is_over {
             self.recents_home(&seat, &output, 0.0);
