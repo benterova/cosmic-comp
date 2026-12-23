@@ -281,6 +281,10 @@ impl State {
         time: InputTime,
     ) -> bool {
         self.common.shell.write().finger_at(position);
+        if (self.common.edge_swipe.as_ref()).is_some_and(|swipe| swipe.slot == slot) {
+            // Nobody has told that the last finger is gone. This one would be taken for it.
+            self.edge_swipe_cancel();
+        }
         if self.common.edge_swipe.is_some() {
             // A second finger makes this a multi-touch gesture, which belongs to the client.
             self.edge_swipe_replay(time);
@@ -918,6 +922,9 @@ impl State {
         {
             crate::shell::Shell::set_focus(self, Some(target), &swipe.seat, Some(serial), false);
         }
+        self.common
+            .client_touches
+            .insert(swipe.slot, (swipe.seat.clone(), swipe.last.as_logical()));
         touch.down(
             self,
             under,

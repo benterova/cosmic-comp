@@ -117,6 +117,7 @@ pub fn setup_ei(
                         // Release any keys/modifiers and pointer buttons this remote still holds
                         data.release_ei_keyboard(&conn);
                         data.release_ei_pointer(&conn);
+                        data.forget_ei_touches(&backend_id);
                         data.clear_input_source_state(&backend_id);
                         data.common.ei_seats.remove(&conn);
                         data.common.ei_keyboard_source.remove(&conn);

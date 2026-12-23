@@ -10,7 +10,8 @@ use crate::{
     config::{CompOutputConfig, Config, ScreenFilter},
     dbus::DBusState,
     input::{
-        PointerFocusState, edge_swipe::EdgeSwipe, gestures::GestureState, recents::RecentsTouch,
+        InputBackendId, PointerFocusState, client_touches::ClientTouches, edge_swipe::EdgeSwipe,
+        gestures::GestureState, recents::RecentsTouch,
     },
     shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState},
     utils::prelude::OutputExt,
@@ -256,6 +257,9 @@ pub struct Common {
     pub recents_touch: Option<RecentsTouch>,
     /// Fingers currently on touchscreens
     pub touch_points: u32,
+    pub client_touches: ClientTouches,
+    /// Where the last finger went down
+    pub touch_source: Option<InputBackendId>,
 
     /// Active libei sender seats, keyed by their `eis` connection. Tracked so their virtual
     /// keyboards can be re-created when the keyboard configuration changes at runtime.
@@ -803,6 +807,8 @@ impl State {
                 edge_swipe: None,
                 recents_touch: None,
                 touch_points: 0,
+                client_touches: Default::default(),
+                touch_source: None,
                 ei_seats: std::collections::HashMap::new(),
                 ei_keyboard_source: std::collections::HashMap::new(),
                 ei_pointer_buttons: std::collections::HashMap::new(),

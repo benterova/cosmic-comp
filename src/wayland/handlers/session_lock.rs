@@ -17,6 +17,8 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, locker: SessionLocker) {
+        // The lock screen starts with fingers of its own.
+        self.forget_touches();
         let mut shell = self.common.shell.write();
 
         // Reject lock if sesion lock exists and is still valid

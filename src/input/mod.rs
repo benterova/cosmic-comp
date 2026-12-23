@@ -95,6 +95,7 @@ use std::{
 
 pub mod actions;
 pub mod back;
+pub mod client_touches;
 pub mod edge_swipe;
 pub mod gestures;
 pub mod osk;
@@ -300,7 +301,11 @@ impl State {
             ScreenOffInput::Wake
         };
         match screen_off_input {
-            ScreenOffInput::Ignore => return,
+            ScreenOffInput::Ignore => {
+                // Also the release of a finger that was down when the screen went off
+                self.forget_touches();
+                return;
+            }
             ScreenOffInput::Pass => {}
             ScreenOffInput::Wake | ScreenOffInput::WakeOnly
                 if matches!(
@@ -1640,6 +1645,7 @@ impl State {
                     std::mem::drop(shell);
 
                     self.common.touch_points += 1;
+                    self.common.touch_source = Some(backend_id.clone());
                     let slot = event.slot();
                     if self.recents_down(&seat, &output, position, Some(slot), event.time())
                         || self.edge_swipe_down(&seat, &output, position, slot, event.time())
@@ -1665,6 +1671,8 @@ impl State {
                     {
                         Shell::set_focus(self, Some(target), &seat, Some(serial), false);
                     }
+                    let known = (seat.clone(), position.as_logical());
+                    self.common.client_touches.insert(event.slot(), known);
                     touch.down(
                         self,
                         under,
@@ -1729,6 +1737,9 @@ impl State {
                     }
                     osk::moved(position.as_logical());
 
+                    if let Some(known) = self.common.client_touches.get_mut(&event.slot()) {
+                        known.1 = position.as_logical();
+                    }
                     let touch = seat.get_touch().unwrap();
                     touch.motion(
                         self,
@@ -1763,16 +1774,21 @@ impl State {
                         return;
                     }
                     self.osk_finger_lifted();
+                    self.common.client_touches.remove(&event.slot());
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
-                    touch.up(
-                        self,
-                        &UpEvent {
-                            slot: event.slot(),
-                            time: event.time(),
-                            serial,
-                        },
-                    );
+                    let up = UpEvent {
+                        slot: event.slot(),
+                        time: event.time(),
+                        serial,
+                    };
+                    let was_grabbed = touch.is_grabbed();
+                    touch.up(self, &up);
+                    if was_grabbed && !touch.is_grabbed() {
+                        // Drag and drop does not tell the client that the finger is gone. For one
+                        // that knows already this does nothing.
+                        touch.up(self, &up);
+                    }
                 }
             }
             InputEvent::TouchCancel { event, .. } => {
@@ -1785,11 +1801,7 @@ impl State {
                     .cloned();
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
-                    self.common.touch_points = 0;
-                    self.recents_cancel();
-                    self.edge_swipe_cancel();
-                    let touch = seat.get_touch().unwrap();
-                    touch.cancel(self);
+                    self.forget_touches();
                 }
             }
             InputEvent::TouchFrame { event, .. } => {

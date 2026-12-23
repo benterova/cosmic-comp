@@ -193,6 +193,10 @@ impl State {
         slot: Option<TouchSlot>,
         time: InputTime,
     ) -> bool {
+        if (self.common.recents_touch.as_ref()).is_some_and(|touch| touch.slot == slot) {
+            // It was never seen to be lifted.
+            self.recents_cancel();
+        }
         let now = Instant::now();
         let mut shell = self.common.shell.write();
         let config = &self.common.config.cosmic_conf.touch_edge_swipes;
