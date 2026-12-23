@@ -38,11 +38,7 @@ impl SeatHandler for State {
         _seat: &smithay::input::Seat<Self>,
         _focused: Option<&Self::KeyboardFocus>,
     ) {
-        if crate::input::osk::field_left()
-            && let Some(ei_state) = self.common.dbus_state.ei_state()
-        {
-            ei_state.deactivated();
-        }
+        self.osk_focus_moved();
     }
 
     fn led_state_changed(&mut self, seat: &smithay::input::Seat<Self>, led_state: LedState) {

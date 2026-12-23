@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::PendingLayer, utils::prelude::*};
+use crate::{input::osk, shell::PendingLayer, utils::prelude::*};
 use smithay::{
     desktop::{LayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output},
     output::Output,
@@ -31,11 +31,16 @@ impl WlrLayerShellHandler for State {
             .as_ref()
             .and_then(Output::from_resource)
             .unwrap_or_else(|| seat.active_output());
+        let is_keyboard = osk::is_keyboard(&namespace);
         shell.pending_layers.push(PendingLayer {
             surface: LayerSurface::new(surface, namespace),
             output,
             seat,
         });
+        std::mem::drop(shell);
+        if is_keyboard {
+            self.osk_appeared();
+        }
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
@@ -76,6 +81,10 @@ impl WlrLayerShellHandler for State {
             shell.workspaces.recalculate();
 
             self.backend.schedule_render(&output);
+            std::mem::drop(shell);
+            if osk::is_keyboard(layer.namespace()) {
+                self.osk_disappeared();
+            }
         }
     }
 }

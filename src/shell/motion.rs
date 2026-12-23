@@ -145,7 +145,7 @@ const LAYER_STYLES: &[(&str, Style)] = &[
     (WORKSPACE_OVERVIEW_NAMESPACE, Style::Shrink),
 ];
 
-fn layer_style(namespace: &str) -> Option<Style> {
+pub fn layer_style(namespace: &str) -> Option<Style> {
     LAYER_STYLES
         .iter()
         .find(|(name, _)| *name == namespace)
