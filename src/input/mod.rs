@@ -217,6 +217,63 @@ impl ModifiersShortcutQueue {
     }
 }
 
+/// What an input event does on a tablet while the screen is off
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenOffInput {
+    /// Something brushed over the glass, or a key was released: nothing happens.
+    Ignore,
+    /// Handle it and leave the screen off.
+    Pass,
+    /// Turn the screen on and handle the event.
+    Wake,
+    /// Turn the screen on. The press is used up, or the power button would turn it off again.
+    WakeOnly,
+}
+
+impl ScreenOffInput {
+    fn of<B: InputBackend>(event: &InputEvent<B>) -> Self {
+        use smithay::backend::input::KeyboardKeyEvent;
+        match event {
+            InputEvent::TouchDown { .. }
+            | InputEvent::TouchMotion { .. }
+            | InputEvent::TouchUp { .. }
+            | InputEvent::TouchCancel { .. }
+            | InputEvent::TouchFrame { .. } => Self::Ignore,
+            // Sensors and the like come and go with the power state.
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } => Self::Pass,
+            InputEvent::Keyboard { event } => {
+                Self::of_key(event.key_code().raw(), event.state() == KeyState::Pressed)
+            }
+            _ => Self::Wake,
+        }
+    }
+
+    fn of_key(key: u32, pressed: bool) -> Self {
+        // Key codes of the kernel, with the offset that xkb adds
+        const MUTE: u32 = 113 + 8;
+        const VOLUME_DOWN: u32 = 114 + 8;
+        const VOLUME_UP: u32 = 115 + 8;
+        match key {
+            MUTE | VOLUME_DOWN | VOLUME_UP => Self::Pass,
+            _ if pressed => Self::WakeOnly,
+            // The key that turned the screen off
+            _ => Self::Pass,
+        }
+    }
+}
+
+#[cfg(test)]
+mod screen_off_tests {
+    use super::ScreenOffInput;
+
+    #[test]
+    fn only_a_press_wakes_and_volume_keys_do_not() {
+        assert_eq!(ScreenOffInput::of_key(116 + 8, true), ScreenOffInput::WakeOnly);
+        assert_eq!(ScreenOffInput::of_key(116 + 8, false), ScreenOffInput::Pass);
+        assert_eq!(ScreenOffInput::of_key(115 + 8, true), ScreenOffInput::Pass);
+    }
+}
+
 impl State {
     #[profiling::function]
     pub fn process_input_event<B: InputBackend>(
@@ -230,11 +287,28 @@ impl State {
         // dropping its link when it sleeps, so it must not power displays back on.
         // Device additions still wake: after a system resume the re-enumerated
         // devices may be the only input seen, and the wake resets idle anyway.
-        if !matches!(
-            &event,
-            InputEvent::DeviceRemoved { .. } | InputEvent::Special(_)
-        ) {
-            crate::wayland::handlers::output_power::set_all_surfaces_dpms_on(self);
+        let screen_off_input = if crate::shell::tablet::mode()
+            && crate::wayland::handlers::output_power::all_surfaces_off(self)
+        {
+            ScreenOffInput::of(&event)
+        } else {
+            ScreenOffInput::Wake
+        };
+        match screen_off_input {
+            ScreenOffInput::Ignore => return,
+            ScreenOffInput::Pass => {}
+            ScreenOffInput::Wake | ScreenOffInput::WakeOnly
+                if matches!(
+                    &event,
+                    InputEvent::DeviceRemoved { .. } | InputEvent::Special(_)
+                ) => {}
+            ScreenOffInput::Wake => {
+                crate::wayland::handlers::output_power::set_all_surfaces_dpms_on(self);
+            }
+            ScreenOffInput::WakeOnly => {
+                crate::wayland::handlers::output_power::set_all_surfaces_dpms_on(self);
+                return;
+            }
         }
 
         crate::shell::tablet::note_input(&event);

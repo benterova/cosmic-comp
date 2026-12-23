@@ -64,7 +64,8 @@ impl State {
                             | shortcuts::action::System::BrightnessUp
                             | shortcuts::action::System::VolumeLower
                             | shortcuts::action::System::VolumeRaise
-                            | shortcuts::action::System::Mute,
+                            | shortcuts::action::System::Mute
+                            | shortcuts::action::System::PowerOff,
                     ))
             )
         {

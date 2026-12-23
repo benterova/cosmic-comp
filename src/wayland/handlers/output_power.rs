@@ -30,6 +30,12 @@ pub fn set_all_surfaces_dpms_on(state: &mut State) {
     }
 }
 
+/// Whether there are displays and all of them are powered off.
+pub fn all_surfaces_off(state: &mut State) -> bool {
+    let mut surfaces = kms_surfaces(state).peekable();
+    surfaces.peek().is_some() && surfaces.all(|surface| !surface.get_dpms())
+}
+
 fn kms_surfaces(state: &mut State) -> impl Iterator<Item = &mut Surface> {
     if let BackendData::Kms(kms_state) = &mut state.backend {
         Some(
