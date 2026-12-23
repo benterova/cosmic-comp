@@ -50,8 +50,8 @@ use cosmic::config::CosmicTk;
 pub use cosmic_comp_config::EdidProduct;
 use cosmic_comp_config::{
     ActivationPolicy, AppearanceConfig, CosmicCompConfig, CursorHideConfig, DecorationPreference,
-    TouchEdgeSwipeConfig,
-    KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling, XwaylandEavesdropping, ZoomConfig,
+    KeyboardConfig, TileBehavior, TouchEdgeSwipeConfig, XkbConfig, XwaylandDescaling,
+    XwaylandEavesdropping, ZoomConfig,
     input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride},
     output::comp::{
         OutputConfig, OutputInfo, OutputState, OutputsConfig, TransformDef, load_outputs,
@@ -1003,6 +1003,16 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
             "touch_edge_swipes" => {
                 let new = get_config::<TouchEdgeSwipeConfig>(&config, "touch_edge_swipes");
                 state.common.config.cosmic_conf.touch_edge_swipes = new;
+            }
+            "tablet_mode" => {
+                let new = get_config::<bool>(&config, "tablet_mode");
+                if new != state.common.config.cosmic_conf.tablet_mode {
+                    state.common.config.cosmic_conf.tablet_mode = new;
+                    state.common.update_config();
+                    for output in state.common.shell.read().outputs() {
+                        state.backend.schedule_render(output);
+                    }
+                }
             }
             "cursor_size" => {
                 let new = get_config::<Option<u32>>(&config, "cursor_size");

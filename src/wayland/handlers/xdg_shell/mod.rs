@@ -5,6 +5,7 @@ use crate::{
         CosmicSurface, ModalBehavior, PendingWindow,
         focus::target::KeyboardFocusTarget,
         grabs::{GrabType, ReleaseMode},
+        tablet,
     },
     utils::prelude::*,
 };
@@ -274,6 +275,11 @@ impl XdgShellHandler for State {
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         let mut shell = self.common.shell.write();
         if let Some(mapped) = shell.element_for_surface(surface.wl_surface()).cloned() {
+            if tablet::keeps_maximized() {
+                // The client expects an answer, even if nothing changes.
+                surface.send_configure();
+                return;
+            }
             shell.unmaximize_request(&mapped, ModalBehavior::Ignore);
         } else if let Some(pending) = shell
             .pending_windows

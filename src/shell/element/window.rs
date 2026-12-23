@@ -67,6 +67,7 @@ use std::{borrow::Cow, fmt, hash::Hash, mem, sync::Arc};
 use wayland_backend::server::ObjectId;
 
 use super::CosmicSurface;
+use crate::shell::tablet;
 
 pub const SSD_HEIGHT: i32 = 36;
 pub const RESIZE_BORDER: i32 = 10;
@@ -164,7 +165,7 @@ impl CosmicWindowInternal {
 
     /// returns if the window has any current or pending server-side decorations
     pub fn has_ssd(&self, pending: bool) -> bool {
-        !self.window.is_decorated(pending)
+        !self.window.is_decorated(pending) && !(tablet::mode() && self.window.is_maximized(pending))
     }
 
     /// returns if the window is currently tiled

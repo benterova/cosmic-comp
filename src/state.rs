@@ -64,7 +64,6 @@ use smithay::{
     output::{Output, Scale, WeakOutput},
     reexports::{
         calloop::{LoopHandle, LoopSignal},
-        wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
         wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode,
         wayland_server::{
             Client, DisplayHandle, Resource,
@@ -748,15 +747,8 @@ impl State {
 
         let layer_shell_state =
             WlrLayerShellState::new_with_filter::<State, _>(dh, client_not_sandboxed);
-        let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
-            dh,
-            [
-                WmCapabilities::Fullscreen,
-                WmCapabilities::Maximize,
-                WmCapabilities::Minimize,
-                WmCapabilities::WindowMenu,
-            ],
-        );
+        let xdg_shell_state =
+            XdgShellState::new_with_capabilities::<State>(dh, crate::shell::tablet::capabilities());
         XdgDialogState::new::<State>(dh);
         let xdg_activation_state = XdgActivationState::new::<State>(dh);
         let xdg_foreign_state = XdgForeignState::new::<State>(dh);

@@ -235,6 +235,8 @@ impl State {
             crate::wayland::handlers::output_power::set_all_surfaces_dpms_on(self);
         }
 
+        crate::shell::tablet::note_input(&event);
+
         use smithay::backend::input::Event;
         match event {
             InputEvent::DeviceAdded { device } => {

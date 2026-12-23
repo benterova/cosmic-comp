@@ -115,6 +115,8 @@ pub struct CosmicCompConfig {
     pub cursor_size: Option<u32>,
     /// Touchscreen swipes that start at a screen edge
     pub touch_edge_swipes: TouchEdgeSwipeConfig,
+    /// Behave like a tablet: applications fill the screen and have no title bar. Off by default
+    pub tablet_mode: bool,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
 }
@@ -157,6 +159,7 @@ impl Default for CosmicCompConfig {
             cursor_shake_to_find: true,
             cursor_size: None,
             touch_edge_swipes: TouchEdgeSwipeConfig::default(),
+            tablet_mode: false,
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
         }

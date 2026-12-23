@@ -102,6 +102,7 @@ pub mod focus;
 pub mod grabs;
 pub mod layout;
 mod seats;
+pub mod tablet;
 mod workspace;
 pub mod zoom;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface};
@@ -1617,6 +1618,19 @@ impl Common {
         for mapped in shell_ref.mapped() {
             mapped.update_appearance_conf(&self.config.cosmic_conf.appearance_settings);
         }
+
+        if tablet::set_mode(self.config.cosmic_conf.tablet_mode) {
+            self.xdg_shell_state
+                .replace_capabilities(tablet::capabilities());
+            for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+                toplevel.with_pending_state(|state| {
+                    state.capabilities.replace(tablet::capabilities());
+                });
+            }
+            // The title bar of maximized windows appears or disappears, which changes their size.
+            // This also sends the configure events.
+            shell_ref.workspaces.recalculate();
+        }
     }
 
     #[profiling::function]
@@ -1730,6 +1744,7 @@ impl Common {
 
 impl Shell {
     pub fn new(config: &Config) -> Self {
+        tablet::set_mode(config.cosmic_conf.tablet_mode);
         let theme = cosmic::theme::system_preference();
 
         let tiling_exceptions = layout::TilingExceptions::new(config.tiling_exceptions.iter());
@@ -2890,6 +2905,9 @@ impl Shell {
                         None,
                         Some(fullscreen_geometry),
                     );
+                    if tablet::opens_maximized(&window.active_window()) {
+                        workspace.floating_layer.map_new_maximized(window.clone());
+                    }
                 }
             }
             Some(FullscreenRestoreState::Floating {
@@ -3024,6 +3042,13 @@ impl Shell {
                 .any(|set| set.sticky_layer.mapped().any(|m| m == elem));
         };
 
+        let opens_maximized =
+            !should_be_sticky && !should_be_minimized && tablet::opens_maximized(&window);
+        if tablet::mode() && !opens_maximized && !should_be_maximized {
+            // The size hints may have changed since the initial configure.
+            window.set_maximized(false);
+        }
+
         let pending_activation = self.pending_activations.remove(&(&window).into());
         let should_be_fullscreen = output.is_some();
         let parent_placement = (!should_be_fullscreen)
@@ -3114,6 +3139,7 @@ impl Shell {
             && !is_dialog
             && !should_be_minimized
             && !should_be_maximized
+            && !opens_maximized
             && !(workspace.is_tiled(&focused.active_window()) && floating_exception)
         {
             stack.add_window(window, None, None);
@@ -3136,7 +3162,16 @@ impl Shell {
         }
 
         let workspace_empty = workspace.mapped().next().is_none();
-        if is_dialog || floating_exception || !workspace.tiling_enabled {
+        if opens_maximized {
+            workspace.floating_layer.map_new_maximized(mapped.clone());
+        } else if is_dialog || floating_exception || !workspace.tiling_enabled {
+            let modal_anchor = modal_anchor.or_else(|| {
+                tablet::mode().then(|| {
+                    layer_map_for_output(&output)
+                        .non_exclusive_zone()
+                        .as_local()
+                })
+            });
             if let Some(anchor) = modal_anchor {
                 workspace
                     .floating_layer
@@ -3164,7 +3199,7 @@ impl Shell {
             self.toggle_sticky(&seat, &mapped);
         }
 
-        if should_be_maximized {
+        if should_be_maximized && !opens_maximized {
             self.maximize_request(&mapped, &seat, false, loop_handle, ModalBehavior::Ignore);
         }
 
@@ -3961,6 +3996,16 @@ impl Shell {
         let mut start_data =
             check_grab_preconditions(seat, serial, client_initiated.then_some(surface))?;
         if self.block_by_modal_child(surface, modal) {
+            return None;
+        }
+
+        if tablet::mode()
+            && !matches!(start_data, GrabStartData::Pointer(_))
+            && self
+                .element_for_surface(surface)
+                .is_none_or(|mapped| mapped.is_maximized(true))
+        {
+            // A finger must not pull a maximized or fullscreen window off the screen.
             return None;
         }
 

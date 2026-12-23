@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::grabs::SeatMoveGrabState, state::ClientState, utils::prelude::*};
+use crate::{
+    shell::{grabs::SeatMoveGrabState, tablet},
+    state::ClientState,
+    utils::prelude::*,
+};
 use calloop::Interest;
 use smithay::{
     backend::{
@@ -380,9 +384,15 @@ impl State {
             .find(|pending| pending.surface.wl_surface().as_deref() == Some(surface))
             && let Some(toplevel) = pending.surface.0.toplevel()
         {
+            let opens_maximized =
+                pending.fullscreen.is_none() && tablet::opens_maximized(&pending.surface);
+            if opens_maximized {
+                // Let the client draw its first frame without shadows and rounded corners.
+                pending.surface.set_maximized(true);
+            }
             let initial_size = if let Some(output) = pending.fullscreen.as_ref() {
                 Some(output.geometry().size.as_logical())
-            } else if pending.maximized {
+            } else if pending.maximized || opens_maximized {
                 let active_output = shell.seats.last_active().active_output();
                 let zone = layer_map_for_output(&active_output).non_exclusive_zone();
                 Some(zone.size)

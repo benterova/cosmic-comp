@@ -438,6 +438,26 @@ impl FloatingLayout {
         self.space.refresh();
     }
 
+    /// Map a window that has not been floating before as maximized. If it gets unmaximized later,
+    /// it is centered and covers two thirds of the output.
+    pub fn map_new_maximized(&mut self, mapped: CosmicMapped) {
+        let zone = layer_map_for_output(self.space.outputs().next().unwrap())
+            .non_exclusive_zone()
+            .as_local();
+        let min_size = mapped.min_size().unwrap_or_default().as_local();
+        let size = Size::from((
+            (zone.size.w / 3 * 2).max(min_size.w),
+            (zone.size.h / 3 * 2).max(min_size.h),
+        ));
+        let original_geometry = Rectangle::new(centered_on(size, zone, zone), size);
+        *mapped.maximized_state.lock().unwrap() = Some(MaximizedState {
+            original_geometry,
+            original_layer: ManagedLayer::Floating,
+            original_snapped: None,
+        });
+        self.map_maximized(mapped, original_geometry, false);
+    }
+
     pub(in crate::shell) fn map_internal(
         &mut self,
         mapped: CosmicMapped,
