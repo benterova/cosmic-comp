@@ -326,6 +326,8 @@ pub struct Shell {
     pub motion: Motion,
     pub use_order: UseOrder<CosmicSurface>,
     home: home::Home,
+    /// Two applications of which one went to fullscreen
+    split_before_fullscreen: Option<split_screen::Before>,
 
     #[cfg(feature = "debug")]
     pub debug_active: bool,
@@ -1810,6 +1812,7 @@ impl Shell {
             motion: Motion::default(),
             use_order: UseOrder::default(),
             home: home::Home::default(),
+            split_before_fullscreen: None,
 
             #[cfg(feature = "debug")]
             debug_active: false,
@@ -3025,7 +3028,8 @@ impl Shell {
                         Some(fullscreen_geometry),
                     );
 
-                    if was_maximized {
+                    // In tablet mode it had shared the output.
+                    if was_maximized || tablet::opens_maximized(&window.active_window()) {
                         let geometry = workspace.floating_layer.element_geometry(&window).unwrap();
                         let mut state = window.maximized_state.lock().unwrap();
                         *state = Some(MaximizedState {
@@ -5357,6 +5361,7 @@ impl Shell {
         }
         let mapped = self.element_for_surface(surface).cloned()?;
         let seat = self.seats.last_active().clone();
+        self.remember_split_screen(&mapped);
         let window;
 
         if let Some((old_output, set)) = self

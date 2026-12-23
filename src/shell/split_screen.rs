@@ -160,6 +160,15 @@ impl DividerMotion {
     }
 }
 
+/// Two applications that were side by side until one of them went to fullscreen
+#[derive(Debug)]
+pub struct Before {
+    fullscreen: CosmicSurface,
+    windows: [CosmicSurface; 2],
+    /// The part of the first one
+    share: f64,
+}
+
 impl Workspace {
     pub fn is_split_screen(&self) -> bool {
         self.tiling_layer.split_screen
@@ -215,6 +224,79 @@ impl Shell {
             })
             .find(|window| windows.contains(window));
         last.as_ref().unwrap_or(&windows[0]) != window
+    }
+
+    /// `mapped` goes to fullscreen, for a video for example. Afterwards both are side by side again.
+    pub fn remember_split_screen(&mut self, mapped: &CosmicMapped) {
+        let Some(workspace) = self.space_for(mapped).filter(|w| w.is_split_screen()) else {
+            return;
+        };
+        let (Some(tiles), Some((divider, zone))) = (workspace.split_tiles(), workspace.divider())
+        else {
+            return;
+        };
+        let middle = divider.loc + divider.size.downscale(2.0).to_point();
+        let share = match is_wide(workspace.output()) {
+            true => (middle.x - zone.loc.x) / zone.size.w,
+            false => (middle.y - zone.loc.y) / zone.size.h,
+        };
+        self.split_before_fullscreen = Some(Before {
+            fullscreen: mapped.active_window(),
+            windows: tiles.map(|(mapped, _)| mapped.active_window()),
+            share,
+        });
+    }
+
+    /// Side by side again after one of them was in fullscreen, unless they are used otherwise by now
+    fn restore_split_screen(
+        &mut self,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        loop_handle: &LoopHandle<'static, State>,
+    ) {
+        let is_fullscreen = |before: &Before| {
+            (self.workspaces.spaces())
+                .flat_map(|workspace| workspace.get_fullscreen_surfaces())
+                .any(|fullscreen| fullscreen.surface == before.fullscreen)
+        };
+        if self
+            .split_before_fullscreen
+            .as_ref()
+            .is_none_or(is_fullscreen)
+        {
+            return;
+        }
+        let Some(Before {
+            fullscreen,
+            windows: [first, second],
+            share,
+        }) = self.split_before_fullscreen.take()
+        else {
+            return;
+        };
+        let is_usable = [&first, &second].into_iter().all(|window| {
+            window.alive()
+                && self.split_screen_of(window).is_none()
+                && (self.element_for_surface(window)).is_some_and(|mapped| !mapped.is_minimized())
+        });
+        let output = (self.element_for_surface(&fullscreen).cloned())
+            .and_then(|mapped| self.space_for(&mapped))
+            .filter(|workspace| {
+                (self.active_space(&workspace.output)).is_some_and(|w| w.handle == workspace.handle)
+            })
+            .map(|workspace| workspace.output.clone());
+        let Some(output) = output.filter(|_| tablet::mode() && is_usable) else {
+            return;
+        };
+        self.start_split_screen(&output, [&first, &second], workspace_state, loop_handle);
+        if let Some(workspace) = self.active_space_mut(&output)
+            && let Some((_, zone)) = workspace.divider()
+        {
+            let position = match is_wide(&output) {
+                true => zone.loc.x + zone.size.w * share,
+                false => zone.loc.y + zone.size.h * share,
+            };
+            workspace.tiling_layer.split_at(position.round() as i32);
+        }
     }
 
     fn empty_workspace(&self, output: &Output) -> Option<WorkspaceHandle> {
@@ -409,8 +491,13 @@ impl Shell {
 }
 
 impl Common {
-    /// End it if one of the two is gone, and turn it with the output.
+    /// End it if one of the two is gone, turn it with the output, and bring it back after fullscreen.
     pub fn refresh_split_screen(&mut self) {
+        if self.shell.read().split_before_fullscreen.is_some() {
+            self.shell
+                .write()
+                .restore_split_screen(&mut self.workspace_state.update(), &self.event_loop_handle);
+        }
         let shell = self.shell.read();
         let split = (shell.workspaces.spaces())
             .filter(|workspace| workspace.is_split_screen())
