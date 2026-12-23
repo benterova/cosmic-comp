@@ -94,6 +94,7 @@ use std::{
 };
 
 pub mod actions;
+pub mod edge_swipe;
 pub mod gestures;
 pub mod tablet_emu;
 
@@ -1518,6 +1519,11 @@ impl State {
 
                     std::mem::drop(shell);
 
+                    self.common.touch_points += 1;
+                    if self.edge_swipe_down(&seat, &output, position, event.slot(), event.time()) {
+                        return;
+                    }
+
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
                     // change the keyboard focus unless the touch is grabbed, like pointer buttons
@@ -1583,6 +1589,10 @@ impl State {
 
                     std::mem::drop(shell);
 
+                    if self.edge_swipe_motion(event.slot(), position, event.time()) {
+                        return;
+                    }
+
                     let touch = seat.get_touch().unwrap();
                     touch.motion(
                         self,
@@ -1610,6 +1620,10 @@ impl State {
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     std::mem::drop(shell);
+                    self.common.touch_points = self.common.touch_points.saturating_sub(1);
+                    if self.edge_swipe_up(event.slot(), event.time()) {
+                        return;
+                    }
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();
                     touch.up(
@@ -1632,6 +1646,8 @@ impl State {
                     .cloned();
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
+                    self.common.touch_points = 0;
+                    self.edge_swipe_cancel();
                     let touch = seat.get_touch().unwrap();
                     touch.cancel(self);
                 }

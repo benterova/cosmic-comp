@@ -9,7 +9,7 @@ use crate::{
     },
     config::{CompOutputConfig, Config, ScreenFilter},
     dbus::DBusState,
-    input::{PointerFocusState, gestures::GestureState},
+    input::{PointerFocusState, edge_swipe::EdgeSwipe, gestures::GestureState},
     shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState},
     utils::prelude::OutputExt,
     wayland::{
@@ -251,6 +251,9 @@ pub struct Common {
     pub kiosk_exit_code: Option<i32>,
 
     pub gesture_state: Option<GestureState>,
+    pub edge_swipe: Option<EdgeSwipe>,
+    /// Fingers currently on touchscreens
+    pub touch_points: u32,
 
     /// Active libei sender seats, keyed by their `eis` connection. Tracked so their virtual
     /// keyboards can be re-created when the keyboard configuration changes at runtime.
@@ -795,6 +798,8 @@ impl State {
                 should_stop: false,
                 kiosk_exit_code: None,
                 gesture_state: None,
+                edge_swipe: None,
+                touch_points: 0,
                 ei_seats: std::collections::HashMap::new(),
                 ei_keyboard_source: std::collections::HashMap::new(),
                 ei_pointer_buttons: std::collections::HashMap::new(),

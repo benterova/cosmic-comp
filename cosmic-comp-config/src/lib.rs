@@ -113,6 +113,8 @@ pub struct CosmicCompConfig {
     pub cursor_shake_to_find: bool,
     /// Cursor size in logical pixels. `None` falls back to `$XCURSOR_SIZE`
     pub cursor_size: Option<u32>,
+    /// Touchscreen swipes that start at a screen edge
+    pub touch_edge_swipes: TouchEdgeSwipeConfig,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
 }
@@ -154,8 +156,53 @@ impl Default for CosmicCompConfig {
             cursor_hide: CursorHideConfig::default(),
             cursor_shake_to_find: true,
             cursor_size: None,
+            touch_edge_swipes: TouchEdgeSwipeConfig::default(),
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
+        }
+    }
+}
+
+/// What a swipe from a screen edge does
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum EdgeSwipeAction {
+    #[default]
+    None,
+    WorkspaceOverview,
+    AppLibrary,
+    Launcher,
+    NextWorkspace,
+    PreviousWorkspace,
+    CloseWindow,
+    /// Run a command
+    Spawn(String),
+}
+
+/// Swipes from the screen edges on a touchscreen. Off by default; meant for tablets.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TouchEdgeSwipeConfig {
+    pub enabled: bool,
+    /// Width of the zone at the edge in which a swipe can start, in logical pixels
+    pub zone: u32,
+    /// How far the finger has to move inward, in logical pixels
+    pub distance: u32,
+    pub left: EdgeSwipeAction,
+    pub right: EdgeSwipeAction,
+    pub top: EdgeSwipeAction,
+    pub bottom: EdgeSwipeAction,
+}
+
+impl Default for TouchEdgeSwipeConfig {
+    fn default() -> Self {
+        TouchEdgeSwipeConfig {
+            enabled: false,
+            zone: 16,
+            distance: 60,
+            left: EdgeSwipeAction::None,
+            right: EdgeSwipeAction::None,
+            top: EdgeSwipeAction::None,
+            bottom: EdgeSwipeAction::None,
         }
     }
 }

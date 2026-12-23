@@ -50,6 +50,7 @@ use cosmic::config::CosmicTk;
 pub use cosmic_comp_config::EdidProduct;
 use cosmic_comp_config::{
     ActivationPolicy, AppearanceConfig, CosmicCompConfig, CursorHideConfig, DecorationPreference,
+    TouchEdgeSwipeConfig,
     KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling, XwaylandEavesdropping, ZoomConfig,
     input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride},
     output::comp::{
@@ -998,6 +999,10 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
             "cursor_shake_to_find" => {
                 let new = get_config::<bool>(&config, "cursor_shake_to_find");
                 state.common.config.cosmic_conf.cursor_shake_to_find = new;
+            }
+            "touch_edge_swipes" => {
+                let new = get_config::<TouchEdgeSwipeConfig>(&config, "touch_edge_swipes");
+                state.common.config.cosmic_conf.touch_edge_swipes = new;
             }
             "cursor_size" => {
                 let new = get_config::<Option<u32>>(&config, "cursor_size");
