@@ -775,6 +775,31 @@ impl Workspace {
         self.fullscreen_geometry_for_surface(&fullscreen.surface)
     }
 
+    /// The location of the surface of a window and its geometry. `None` if it is not here, or not
+    /// a window of its own.
+    pub fn window_place(
+        &self,
+        window: &CosmicSurface,
+    ) -> Option<(Point<i32, Local>, Rectangle<i32, Local>)> {
+        if let Some(fullscreen) = self
+            .get_fullscreen_surfaces()
+            .find(|f| &f.surface == window)
+        {
+            let geometry = self.fullscreen_geometry_for(fullscreen);
+            return Some((geometry.loc, geometry));
+        }
+        let mapped = self
+            .mapped()
+            .find(|mapped| mapped.active_window() == *window)?;
+        if mapped.stack_ref().is_some_and(|stack| stack.len() > 1) {
+            return None;
+        }
+        let geometry = self.element_geometry(mapped)?;
+        let title_bar = mapped.active_window_offset().as_local();
+        let location = geometry.loc + title_bar - mapped.geometry().loc.as_local();
+        Some((location, geometry))
+    }
+
     pub fn element_for_surface<S>(&self, surface: &S) -> Option<&CosmicMapped>
     where
         CosmicSurface: PartialEq<S>,

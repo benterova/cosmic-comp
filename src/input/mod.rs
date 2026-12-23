@@ -236,6 +236,12 @@ impl State {
         }
 
         crate::shell::tablet::note_input(&event);
+        if matches!(
+            event,
+            InputEvent::Keyboard { .. } | InputEvent::PointerButton { .. }
+        ) {
+            self.common.shell.write().use_order.settle();
+        }
 
         use smithay::backend::input::Event;
         match event {
@@ -1525,6 +1531,7 @@ impl State {
                     if self.edge_swipe_down(&seat, &output, position, event.slot(), event.time()) {
                         return;
                     }
+                    self.common.shell.write().use_order.settle();
 
                     let serial = SERIAL_COUNTER.next_serial();
                     let touch = seat.get_touch().unwrap();

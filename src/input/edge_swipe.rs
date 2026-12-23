@@ -13,8 +13,9 @@
 use crate::{
     backend::render::gesture_bar::shows_fullscreen,
     shell::{
-        SeatExt,
-        motion::CLIENT_TIMEOUT,
+        CosmicSurface, SeatExt,
+        focus::target::KeyboardFocusTarget,
+        motion::{CLIENT_TIMEOUT, Page, Snapshot, Style},
         tablet::{self, BAR_HEIGHT},
     },
     state::State,
@@ -28,12 +29,14 @@ use cosmic_comp_config::{EdgeSwipeAction, TouchEdgeSwipeConfig};
 use cosmic_settings_config::shortcuts;
 use smithay::{
     backend::input::{InputTime, TouchSlot},
+    desktop::layer_map_for_output,
     input::{
         Seat,
         touch::{DownEvent, MotionEvent},
     },
     output::Output,
     utils::{Point, Rectangle, SERIAL_COUNTER},
+    wayland::seat::WaylandFocus,
 };
 use std::{
     collections::VecDeque,
@@ -111,18 +114,42 @@ const VELOCITY_WINDOW: Duration = Duration::from_millis(80);
 /// Movement while a finger counts as resting, in logical pixels.
 const REST_JITTER: f64 = 8.0;
 
+/// How far the next application must have come to stay, in pages, with [`LOOKAHEAD`] added.
+const PAGE_THRESHOLD: f64 = 0.2;
+/// The finger is taken to go on for so many seconds when it is lifted.
+const LOOKAHEAD: f64 = 0.15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Follows {
+    /// A sheet from the top
+    Sheet,
+    /// The application on screen, which gets out of the way
+    App,
+    /// The application on screen and those beside it. With the finger at `start` the first one
+    /// was `offset` pages away from its place, and there is one on the `left` and on the `right`.
+    Pages {
+        start: f64,
+        offset: f64,
+        left: bool,
+        right: bool,
+    },
+}
+
 /// What follows the finger, and how fast it goes.
 #[derive(Debug)]
 struct Tracking {
-    /// Time and distance from the edge as a part of the output height
+    follows: Follows,
+    /// Time and distance from the edge as a part of the output height, or how far the application
+    /// on screen has moved to the right as a part of its width
     samples: VecDeque<(Instant, f64)>,
     /// Where the finger was when the hold timer started
     rest: f64,
 }
 
 impl Tracking {
-    fn new() -> Self {
+    fn new(follows: Follows) -> Self {
         Tracking {
+            follows,
             samples: VecDeque::new(),
             rest: f64::MIN,
         }
@@ -139,7 +166,7 @@ impl Tracking {
         self.samples.back().map_or(0.0, |(_, distance)| *distance)
     }
 
-    /// Output heights per second, away from the edge
+    /// In the unit of the distance per second
     fn velocity(&self, now: Instant) -> f64 {
         let (Some((start, from)), Some((end, to))) = (self.samples.front(), self.samples.back())
         else {
@@ -154,7 +181,31 @@ impl Tracking {
 
     /// Whether the swipe goes through: where the finger would get in a moment decides.
     fn goes_through(&self, now: Instant) -> bool {
-        self.distance() + 0.15 * self.velocity(now) > 0.12
+        self.distance() + LOOKAHEAD * self.velocity(now) > 0.12
+    }
+
+    /// Which application to settle on: -1 for the one on the left, 1 for the one on the right.
+    fn page(&self, now: Instant) -> i32 {
+        let Follows::Pages {
+            offset,
+            left,
+            right,
+            ..
+        } = self.follows
+        else {
+            return 0;
+        };
+        // Only what this finger did counts, not where the last one has left the applications.
+        let moved = self.distance() - offset;
+        let ahead = moved + LOOKAHEAD * self.velocity(now);
+        // Throwing back what has come in is no way to the other side.
+        if left && moved > 0.0 && ahead > PAGE_THRESHOLD {
+            -1
+        } else if right && moved < 0.0 && ahead < -PAGE_THRESHOLD {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -189,6 +240,16 @@ fn judge(edge: Edge, from: Point<f64, Global>, to: Point<f64, Global>, distance:
     }
 }
 
+/// Where the application on screen is if the finger has moved it by `offset` pages. Without one to
+/// go to it gives way only a little.
+fn page_offset(offset: f64, left: bool, right: bool) -> f64 {
+    if (offset > 0.0 && left) || (offset < 0.0 && right) {
+        offset.clamp(-1.0, 1.0)
+    } else {
+        0.12 * (1.0 - (-2.0 * offset.abs()).exp()) * offset.signum()
+    }
+}
+
 /// The finger currently held back, or swallowed after its swipe was recognized.
 #[derive(Debug)]
 pub struct EdgeSwipe {
@@ -207,6 +268,18 @@ pub struct EdgeSwipe {
     /// Runs out when the finger rests: before the swipe is recognized it becomes a normal touch,
     /// while something follows it `bottom_hold` runs
     hold_timer: Option<RegistrationToken>,
+}
+
+/// The last frame of `window`, to be shown beside the application on screen.
+fn page(shell: &Shell, window: &CosmicSurface, output: &Output, side: i32) -> Option<Page> {
+    let (location, geometry) = shell.window_place(window)?;
+    let zone = layer_map_for_output(output).window_zone();
+    Some(Page {
+        side,
+        snapshot: Snapshot::of_hidden(&*window.wl_surface()?),
+        location: location.as_logical().to_f64(),
+        fills_zone: geometry.size.w == zone.size.w && geometry.size.h == zone.size.h,
+    })
 }
 
 impl State {
@@ -313,6 +386,13 @@ impl State {
             self.edge_swipe_track();
             return true;
         }
+        if swipe.edge == Edge::Bottom && tablet::bar() {
+            let (inward, along) = swipe.edge.split(swipe.start, position);
+            if along >= JITTER && along >= inward {
+                self.edge_swipe_slide(time);
+                return true;
+            }
+        }
 
         match judge(swipe.edge, swipe.start, position, distance) {
             Verdict::Undecided => {}
@@ -325,7 +405,10 @@ impl State {
                 }
                 seat.set_active_output(&swipe.output.clone());
                 if tracks {
-                    swipe.tracking = Some(Tracking::new());
+                    swipe.tracking = Some(Tracking::new(match edge {
+                        Edge::Top => Follows::Sheet,
+                        _ => Follows::App,
+                    }));
                     self.edge_swipe_track();
                     if edge == Edge::Bottom {
                         // What to open is known only when the finger is lifted or rests.
@@ -406,6 +489,110 @@ impl State {
         }
     }
 
+    /// The finger moves along the gesture bar.
+    fn edge_swipe_slide(&mut self, time: InputTime) {
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        swipe.done = true;
+        if let Some(token) = swipe.hold_timer.take() {
+            self.common.event_loop_handle.remove(token);
+        }
+        let (seat, output) = (swipe.seat.clone(), swipe.output.clone());
+        // Without the jitter, so that nothing jumps when it starts to move
+        let start = swipe.start.x + JITTER.copysign(swipe.last.x - swipe.start.x);
+        seat.set_active_output(&output);
+
+        let mut shell = self.common.shell.write();
+        // From the home screen or the overview it leads back to the application.
+        let covered = [
+            (Style::Grow, EdgeSwipeAction::AppLibrary),
+            (Style::Shrink, EdgeSwipeAction::WorkspaceOverview),
+        ]
+        .into_iter()
+        .find_map(|(style, action)| shell.motion.has_layer(&output, &[style]).then_some(action));
+        if let Some(action) = covered {
+            drop(shell);
+            self.run_edge_swipe_action(action, &seat, time);
+            return;
+        }
+
+        let (older, newer) = shell.quick_switch_neighbours(&output, &seat);
+        // Another finger may take over before the last slide has settled.
+        let offset = shell.motion.slide_offset(&output);
+        let follows = Follows::Pages {
+            start,
+            offset,
+            left: older.is_some(),
+            right: newer.is_some(),
+        };
+        if tablet::motion() {
+            let pages = [(-1, older), (1, newer)]
+                .into_iter()
+                .filter_map(|(side, window)| page(&shell, &window?, &output, side))
+                .collect();
+            shell.motion.slide(&output, offset);
+            shell.motion.set_pages(pages);
+        }
+        drop(shell);
+        if let Some(swipe) = self.common.edge_swipe.as_mut() {
+            swipe.tracking = Some(Tracking::new(follows));
+        }
+        self.edge_swipe_track();
+    }
+
+    /// The finger has let go of the applications: settle on the nearest one.
+    fn edge_swipe_settle(
+        &mut self,
+        tracking: Tracking,
+        cancelled: bool,
+        seat: &Seat<State>,
+        output: &Output,
+        now: Instant,
+    ) {
+        let velocity = tracking.velocity(now);
+        let mut shell = self.common.shell.write();
+        let side = if cancelled { 0 } else { tracking.page(now) };
+        let (older, newer) = shell.quick_switch_neighbours(output, seat);
+        let next = match side {
+            -1 => older,
+            1 => newer,
+            _ => None,
+        };
+        let Some(next) = next else {
+            shell.motion.release_slide(None, velocity);
+            return;
+        };
+        let left = shell
+            .active_space(output)
+            .and_then(|workspace| shell.app_on(workspace, seat))
+            .and_then(|window| page(&shell, &window, output, -side))
+            .unwrap_or(Page {
+                side: -side,
+                snapshot: None,
+                location: Point::default(),
+                fills_zone: false,
+            });
+        shell.motion.release_slide(Some(left), velocity);
+
+        let handle = shell
+            .workspaces
+            .spaces()
+            .find(|workspace| workspace.window_place(&next).is_some())
+            .map(|workspace| workspace.handle);
+        if let Some(handle) = handle {
+            let mut workspace_state = self.common.workspace_state.update();
+            shell.activate_at_once(output, &handle, &mut workspace_state);
+        }
+        let target = match shell.element_for_surface(&next) {
+            Some(mapped) => KeyboardFocusTarget::Element(mapped.clone()),
+            None => KeyboardFocusTarget::Fullscreen(next.clone()),
+        };
+        shell.use_order.browse_to(next);
+        drop(shell);
+        Shell::set_focus(self, Some(&target), seat, None, false);
+    }
+
     /// Move what follows the finger to where the finger is.
     fn edge_swipe_track(&mut self) {
         let holds =
@@ -417,6 +604,25 @@ impl State {
             return;
         };
         let output = swipe.output.geometry().to_f64();
+        if let Follows::Pages {
+            start,
+            offset,
+            left,
+            right,
+        } = tracking.follows
+        {
+            let moved = offset + (swipe.last.x - start) / output.size.w;
+            tracking.add(Instant::now(), moved);
+            if tablet::motion() {
+                self.common
+                    .shell
+                    .write()
+                    .motion
+                    .slide(&swipe.output, page_offset(moved, left, right));
+            }
+            self.backend.schedule_render(&swipe.output);
+            return;
+        }
         let distance = match swipe.edge {
             Edge::Top => swipe.last.y - output.loc.y,
             _ => output.loc.y + output.size.h - swipe.last.y,
@@ -500,6 +706,11 @@ impl State {
         let velocity = tracking.velocity(now);
         let through = !cancelled && tracking.goes_through(now);
         let (edge, seat, output) = (swipe.edge, swipe.seat.clone(), swipe.output.clone());
+        if matches!(tracking.follows, Follows::Pages { .. }) {
+            self.edge_swipe_settle(tracking, cancelled, &seat, &output, now);
+            self.backend.schedule_render(&output);
+            return;
+        }
 
         let run = if edge == Edge::Top {
             let mut shell = self.common.shell.write();
@@ -546,6 +757,7 @@ impl State {
             self.common.event_loop_handle.remove(token);
         }
 
+        self.common.shell.write().use_order.settle();
         let touch = swipe.seat.get_touch().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
         let (under, focus) = {
@@ -660,7 +872,7 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let track = |samples: &[(u64, f64)]| {
-            let mut tracking = Tracking::new();
+            let mut tracking = Tracking::new(Follows::App);
             for (ms, distance) in samples {
                 tracking.add(at(*ms), *distance);
             }
@@ -676,6 +888,43 @@ mod tests {
         assert!(!track(&[(0, 0.4), (16, 0.35), (32, 0.25), (48, 0.15)]).goes_through(at(50)));
         // A single sample has no speed
         assert_eq!(track(&[(0, 0.4)]).velocity(at(0)), 0.0);
+    }
+
+    #[test]
+    fn slides_settle_on_a_neighbour() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let settle = |left, right, samples: &[(u64, f64)], end| {
+            let mut tracking = Tracking::new(Follows::Pages {
+                start: 0.0,
+                offset: 0.0,
+                left,
+                right,
+            });
+            for (ms, offset) in samples {
+                tracking.add(at(*ms), *offset);
+            }
+            tracking.page(at(end))
+        };
+        let flick = [(0, 0.0), (16, 0.03), (32, 0.06)];
+        assert_eq!(settle(true, true, &flick, 40), -1);
+        assert_eq!(settle(false, true, &flick, 40), 0);
+        assert_eq!(settle(true, true, &flick.map(|(t, x)| (t, -x)), 40), 1);
+        // Slowly and not far
+        assert_eq!(settle(true, true, &[(0, 0.0), (500, 0.1)], 900), 0);
+        // Far, but thrown back
+        assert_eq!(settle(true, true, &[(0, 0.5), (50, 0.3)], 55), 0);
+        assert_eq!(settle(true, true, &[(0, 0.0), (500, 0.4)], 900), -1);
+    }
+
+    #[test]
+    fn there_is_a_soft_stop_without_a_neighbour() {
+        assert_eq!(page_offset(0.4, true, false), 0.4);
+        assert_eq!(page_offset(1.4, true, false), 1.0);
+        for offset in [0.1, 0.4, 1.0] {
+            assert!((0.0..0.12).contains(&page_offset(offset, false, true)));
+            assert!((-0.12..0.0).contains(&page_offset(-offset, true, false)));
+        }
     }
 
     #[test]

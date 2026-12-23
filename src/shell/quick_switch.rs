@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Which application is next when the user slides along the gesture bar.
+//!
+//! The applications are ordered by last use. While the user goes from one to the next, the order
+//! stays as it is; otherwise the second swipe would lead back to where the first one came from.
+//! It is brought up to date once the user does something with an application.
+
+use super::{CosmicSurface, Shell, Workspace, focus::FocusTarget};
+use crate::state::State;
+use smithay::{input::Seat, output::Output, utils::IsAlive};
+
+/// Windows (or anything that can stand for them in a test), last used first
+#[derive(Debug)]
+pub struct UseOrder<W> {
+    order: Vec<W>,
+    /// Set while the user goes through the applications: the one they have got to
+    browsing: Option<W>,
+}
+
+impl<W> Default for UseOrder<W> {
+    fn default() -> Self {
+        UseOrder {
+            order: Vec::new(),
+            browsing: None,
+        }
+    }
+}
+
+impl<W: PartialEq + Clone> UseOrder<W> {
+    /// `window` got the focus.
+    pub fn focused(&mut self, window: W) {
+        if self.browsing.as_ref() == Some(&window) {
+            return;
+        }
+        self.settle();
+        self.to_front(window);
+    }
+
+    /// The user goes on to `window`, which must not change the order.
+    pub fn browse_to(&mut self, window: W) {
+        self.browsing = Some(window);
+    }
+
+    /// The user works with the application on screen.
+    pub fn settle(&mut self) {
+        if let Some(window) = self.browsing.take() {
+            self.to_front(window);
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&W) -> bool) {
+        self.order.retain(&keep);
+        self.browsing.take_if(|window| !keep(window));
+    }
+
+    fn to_front(&mut self, window: W) {
+        self.order.retain(|other| *other != window);
+        self.order.insert(0, window);
+    }
+
+    /// Sort `windows` by last use. Those that never had the focus are the last.
+    pub fn sort(&self, windows: Vec<W>) -> Vec<W> {
+        let mut sorted = self
+            .order
+            .iter()
+            .filter(|window| windows.contains(window))
+            .cloned()
+            .collect::<Vec<_>>();
+        for window in windows {
+            if !sorted.contains(&window) {
+                sorted.push(window);
+            }
+        }
+        sorted
+    }
+}
+
+/// The applications before and after `current` in `order`. Without one on screen the last used is
+/// the next older one.
+pub fn neighbours<W: PartialEq + Clone>(
+    order: &[W],
+    current: Option<&W>,
+) -> (Option<W>, Option<W>) {
+    let Some(idx) = current.and_then(|current| order.iter().position(|w| w == current)) else {
+        return (order.first().cloned(), None);
+    };
+    (
+        order.get(idx + 1).cloned(),
+        idx.checked_sub(1).and_then(|idx| order.get(idx)).cloned(),
+    )
+}
+
+impl Shell {
+    /// The window a dialog belongs to, or the window itself.
+    pub fn main_window(&self, window: &CosmicSurface) -> CosmicSurface {
+        let mut window = window.clone();
+        // X11 windows can be in a cycle
+        for _ in 0..8 {
+            match self.parent_of(&window).map(|parent| match parent {
+                super::focus::target::KeyboardFocusTarget::Fullscreen(surface) => Some(surface),
+                parent => self.focused_element(&parent).map(|m| m.active_window()),
+            }) {
+                Some(Some(parent)) => window = parent,
+                _ => break,
+            }
+        }
+        window
+    }
+
+    /// The application the user sees on `workspace`.
+    pub fn app_on(&self, workspace: &Workspace, seat: &Seat<State>) -> Option<CosmicSurface> {
+        let window = match workspace.focus_stack.get(seat).last()? {
+            FocusTarget::Window(mapped) => mapped.active_window(),
+            FocusTarget::Fullscreen(surface) => surface.clone(),
+        };
+        Some(self.main_window(&window))
+    }
+
+    /// The next older and the next newer application on `output`.
+    pub fn quick_switch_neighbours(
+        &self,
+        output: &Output,
+        seat: &Seat<State>,
+    ) -> (Option<CosmicSurface>, Option<CosmicSurface>) {
+        let windows = self
+            .workspaces
+            .spaces_for_output(output)
+            .flat_map(|workspace| {
+                let fullscreen = workspace.get_fullscreen_surfaces().map(|f| &f.surface);
+                let mapped = workspace.mapped().map(|mapped| mapped.active_window());
+                fullscreen.cloned().chain(mapped)
+            })
+            .filter(|window| window.alive() && self.parent_of(window).is_none())
+            .collect();
+        let current = self
+            .active_space(output)
+            .and_then(|workspace| self.app_on(workspace, seat));
+        neighbours(&self.use_order.sort(windows), current.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_is_fixed_while_browsing() {
+        let mut uses = UseOrder::default();
+        for app in ["a", "b", "c", "d"] {
+            uses.focused(app);
+        }
+        let order = |uses: &UseOrder<&'static str>| uses.sort(vec!["a", "b", "c", "d"]);
+        assert_eq!(order(&uses), ["d", "c", "b", "a"]);
+        assert_eq!(neighbours(&order(&uses), Some(&"d")), (Some("c"), None));
+
+        for app in ["c", "b"] {
+            uses.browse_to(app);
+            uses.focused(app);
+        }
+        assert_eq!(order(&uses), ["d", "c", "b", "a"]);
+        assert_eq!(
+            neighbours(&order(&uses), Some(&"b")),
+            (Some("a"), Some("c"))
+        );
+
+        // A touch in the application
+        uses.settle();
+        assert_eq!(order(&uses), ["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn another_window_ends_browsing() {
+        let mut uses = UseOrder::default();
+        uses.focused("a");
+        uses.focused("b");
+        uses.browse_to("a");
+        uses.focused("a");
+        uses.focused("new");
+        assert_eq!(uses.sort(vec!["a", "b", "new"]), ["new", "a", "b"]);
+    }
+
+    #[test]
+    fn unknown_and_closed_windows() {
+        let mut uses = UseOrder::default();
+        uses.focused("a");
+        uses.focused("b");
+        assert_eq!(uses.sort(vec!["x", "a"]), ["a", "x"]);
+        assert_eq!(neighbours(&["a", "x"], None), (Some("a"), None));
+        assert_eq!(neighbours::<&str>(&[], None), (None, None));
+        uses.retain(|w| *w != "b");
+        assert_eq!(uses.sort(vec!["a", "b"]), ["a", "b"]);
+    }
+}

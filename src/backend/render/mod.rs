@@ -1163,10 +1163,57 @@ where
                         elements.extend(place(elem.into(), &placement).map(Into::into));
                     }
                     if location.x == 0.0
+                        && idx < 4
                         && let Some(elem) = bar.strip(renderer, 2 + idx, placement.alpha)
                     {
                         elements.extend(place(elem.into(), &placement).map(Into::into));
                     }
+                }
+                if workspace.handle == current.0 {
+                    for (idx, (page, placement)) in
+                        shell.motion.pages(output, frame_time).enumerate()
+                    {
+                        let mut push = |elem: WorkspaceRenderElement<R>| {
+                            if let Some(elem) = place(elem, &placement) {
+                                elements.push(CosmicElement::Workspace(
+                                    RelocateRenderElement::from_element(
+                                        elem,
+                                        placement.offset.to_physical_precise_round(scale),
+                                        Relocate::Relative,
+                                    ),
+                                ));
+                            }
+                        };
+                        if let Some(snapshot) = &page.snapshot {
+                            for elem in snapshot.elements(renderer, page.location, scale, 1.0) {
+                                push(elem.into());
+                            }
+                        }
+                        if page.fills_zone
+                            && let Some(elem) = bar.strip(renderer, 6 + idx, 1.0)
+                        {
+                            push(elem.into());
+                        }
+                    }
+                }
+                // The strip below the windows is a part of them.
+                let slot = (workspace.handle != current.0) as usize;
+                let fullscreen_on_top = matches!(
+                    workspace.focus_stack.get(last_active_seat).last(),
+                    Some(FocusTarget::Fullscreen(_))
+                );
+                if !fullscreen_on_top
+                    && let Some(alpha) = workspace.floating_layer.maximized_openness()
+                    && let Some(elem) = bar.strip(renderer, slot, alpha)
+                    && let Some(elem) = place(elem.into(), &app)
+                {
+                    elements.push(CosmicElement::Workspace(
+                        RelocateRenderElement::from_element(
+                            elem,
+                            (offset.to_f64() + app.offset).to_physical_precise_round(scale),
+                            Relocate::Relative,
+                        ),
+                    ));
                 }
                 workspace.render(
                     renderer,
@@ -1189,20 +1236,6 @@ where
                         }
                     },
                 );
-                // The strip below the windows is a part of them.
-                let slot = (workspace.handle != current.0) as usize;
-                if let Some(alpha) = workspace.floating_layer.maximized_openness()
-                    && let Some(elem) = bar.strip(renderer, slot, alpha)
-                    && let Some(elem) = place(elem.into(), &app)
-                {
-                    elements.push(CosmicElement::Workspace(
-                        RelocateRenderElement::from_element(
-                            elem,
-                            (offset.to_f64() + app.offset).to_physical_precise_round(scale),
-                            Relocate::Relative,
-                        ),
-                    ));
-                }
             }
         };
 

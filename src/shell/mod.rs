@@ -102,6 +102,7 @@ pub mod focus;
 pub mod grabs;
 pub mod layout;
 pub mod motion;
+pub mod quick_switch;
 mod seats;
 pub mod tablet;
 mod workspace;
@@ -126,6 +127,7 @@ use self::{
         tiling::{NodeDesc, ResizeForkGrab, TilingLayout},
     },
     motion::Motion,
+    quick_switch::UseOrder,
 };
 
 const ANIMATION_DURATION: Duration = Duration::from_millis(200);
@@ -317,6 +319,7 @@ pub struct Shell {
     tiling_exceptions: TilingExceptions,
     pending_focus_overrides: Vec<PendingFocusOverride>,
     pub motion: Motion,
+    pub use_order: UseOrder<CosmicSurface>,
 
     #[cfg(feature = "debug")]
     pub debug_active: bool,
@@ -1793,6 +1796,7 @@ impl Shell {
             tiling_exceptions,
             pending_focus_overrides: Vec::new(),
             motion: Motion::default(),
+            use_order: UseOrder::default(),
 
             #[cfg(feature = "debug")]
             debug_active: false,
@@ -3303,6 +3307,34 @@ impl Shell {
         wants_focus.then(|| pending.surface.into())
     }
 
+    /// Switch to a workspace without the usual animation, something else moves the windows.
+    pub fn activate_at_once(
+        &mut self,
+        output: &Output,
+        handle: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) {
+        let Some(idx) = self.workspaces.idx_for_handle(output, handle) else {
+            return;
+        };
+        let delta = WorkspaceDelta::new_shortcut();
+        if self.activate(output, idx, delta, workspace_state).is_ok() {
+            for set in self.workspaces.sets.values_mut() {
+                set.previously_active = None;
+            }
+        }
+    }
+
+    /// Where a window is on its output: the location of its surface and its geometry.
+    pub fn window_place(
+        &self,
+        window: &CosmicSurface,
+    ) -> Option<(Point<i32, Local>, Rectangle<i32, Local>)> {
+        self.workspaces
+            .spaces()
+            .find_map(|workspace| workspace.window_place(window))
+    }
+
     /// Let a window that is about to be unmapped fade out.
     pub fn animate_close(&mut self, surface: &WlSurface) {
         if !tablet::motion() {
@@ -3326,29 +3358,23 @@ impl Shell {
             return;
         };
 
-        let (geometry, location, openness) = if let Some(fullscreen) = workspace
+        let Some(window) = workspace
             .get_fullscreen_surfaces()
-            .find(|f| &f.surface == surface)
-        {
-            let geometry = workspace.fullscreen_geometry_for(fullscreen);
-            (geometry, geometry.loc, 1.0)
-        } else {
-            let layer = &workspace.floating_layer;
-            let Some(mapped) = layer
-                .mapped()
-                .find(|mapped| mapped.active_window() == *surface)
-            else {
-                // Hidden in a stack
-                return;
-            };
-            if mapped.stack_ref().is_some_and(|stack| stack.len() > 1) {
-                return;
-            }
-            let geometry = layer.element_geometry(mapped).unwrap();
-            let title_bar = mapped.active_window_offset().as_local();
-            let location = geometry.loc + title_bar - mapped.geometry().loc.as_local();
-            (geometry, location, layer.openness(mapped))
+            .map(|f| f.surface.clone())
+            .chain(workspace.floating_layer.windows())
+            .find(|window| window == surface)
+        else {
+            return;
         };
+        // `None` if it is hidden in a stack
+        let Some((location, geometry)) = workspace.window_place(&window) else {
+            return;
+        };
+        let layer = &workspace.floating_layer;
+        let openness = layer
+            .mapped()
+            .find(|mapped| mapped.active_window() == window)
+            .map_or(1.0, |mapped| layer.openness(mapped));
         self.motion.window_closed(
             surface,
             &workspace.output,

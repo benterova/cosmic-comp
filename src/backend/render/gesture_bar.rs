@@ -35,7 +35,7 @@ struct Ids {
     handle: Id,
     outline: Id,
     cover: Id,
-    strips: [Id; 6],
+    strips: [Id; 8],
 }
 
 pub struct GestureBar<'a> {

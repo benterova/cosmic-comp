@@ -202,10 +202,10 @@ pub fn register_renderer<R: AsGlowRenderer>(renderer: &R) {
 
 /// The last frame of a surface and its subsurfaces, front to back. It only holds on to the
 /// textures the renderers have imported anyway, nothing is copied.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Snapshot(Vec<SnapshotSurface>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SnapshotSurface {
     id: Id,
     textures: Vec<(ContextId<GlesTexture>, GlesTexture)>,
@@ -221,6 +221,17 @@ struct SnapshotSurface {
 struct LastFrame(Mutex<Option<Snapshot>>);
 
 impl Snapshot {
+    /// The last frame of a window that is covered or on another workspace, which may have newer
+    /// content that has not been drawn.
+    pub fn of_hidden(surface: &WlSurface) -> Option<Snapshot> {
+        Snapshot::new(surface).or_else(|| {
+            with_states(surface, |states| {
+                let last = states.data_map.get::<LastFrame>()?;
+                last.0.lock().unwrap().clone()
+            })
+        })
+    }
+
     /// `None` if a part of the surface has not been drawn yet.
     pub fn new(surface: &WlSurface) -> Option<Snapshot> {
         let renderers = RENDERERS.lock().unwrap().clone();
@@ -435,6 +446,61 @@ fn app_placement(output_size: Size<i32, Logical>, distance: f64) -> Placement {
     }
 }
 
+/// The applications beside the one on screen, while the user goes from one to the other.
+#[derive(Debug)]
+struct Slide {
+    output: Output,
+    pages: Vec<Page>,
+    phase: SlidePhase,
+}
+
+/// The value is how far the application on screen is to the right of its place, in pages.
+#[derive(Debug, Clone, Copy)]
+enum SlidePhase {
+    Following(f64),
+    Settling(Glide),
+}
+
+/// The last frame of an application that is not on screen.
+#[derive(Debug)]
+pub struct Page {
+    /// -1 for the older one on the left, 1 for the newer one on the right
+    pub side: i32,
+    pub snapshot: Option<Snapshot>,
+    /// Location of the surface, relative to the output
+    pub location: Point<f64, Logical>,
+    /// Whether it fills the area above the gesture bar
+    pub fills_zone: bool,
+}
+
+impl Slide {
+    fn value(&self, now: Instant) -> f64 {
+        match self.phase {
+            SlidePhase::Following(value) => value,
+            SlidePhase::Settling(glide) => glide.value(now),
+        }
+    }
+}
+
+/// Space between two applications while they move, in logical pixels.
+const PAGE_GAP: f64 = 32.0;
+/// They get smaller by this much on the way, so that they can be told apart.
+const PAGE_SHRINK: f64 = 0.06;
+
+/// Where an application is drawn that is `offset` pages to the right of its place.
+fn page_placement(output_size: Size<i32, Logical>, offset: f64) -> Placement {
+    let (w, h) = (output_size.w as f64, output_size.h as f64);
+    // From the nearest place where one of them fills the screen
+    let away = (offset.abs().min((1.0 - offset.abs()).abs()) / 0.2).min(1.0);
+    let scale = 1.0 - PAGE_SHRINK * away * away * (3.0 - 2.0 * away);
+    Placement {
+        offset: Point::new(offset * (w * scale + PAGE_GAP), 0.0),
+        center: Point::new(w / 2.0, h / 2.0),
+        scale,
+        alpha: 1.0,
+    }
+}
+
 /// How far a sheet from the top reaches down, as a part of the output height. Its client knows
 /// better, but has no way to tell. If the guess is wrong, the sheet runs ahead of or behind the
 /// finger by the difference.
@@ -491,6 +557,7 @@ pub struct Motion {
     /// output height
     pull: Option<(Output, f64)>,
     app: Option<AppMotion>,
+    slide: Option<Slide>,
     /// One more frame is needed to show the final state
     dirty: AtomicBool,
     stats: Mutex<Option<Stats>>,
@@ -502,6 +569,7 @@ impl Motion {
         self.closing.clear();
         self.pull = None;
         self.app = None;
+        self.slide = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -517,6 +585,10 @@ impl Motion {
             || self.app.as_ref().is_some_and(|app| match app.phase {
                 AppPhase::Following(_) => false,
                 AppPhase::Leaving(glide) | AppPhase::Returning(glide) => !glide.done(now),
+            })
+            || self.slide.as_ref().is_some_and(|slide| match slide.phase {
+                SlidePhase::Following(_) => false,
+                SlidePhase::Settling(glide) => !glide.done(now),
             })
     }
 
@@ -553,12 +625,19 @@ impl Motion {
                 arrived = true;
             }
         }
+        if self.slide.as_ref().is_some_and(
+            |slide| matches!(slide.phase, SlidePhase::Settling(glide) if glide.done(now)),
+        ) {
+            self.slide = None;
+            arrived = true;
+        }
         if arrived {
             self.dirty.store(true, Ordering::SeqCst);
         }
         if self.layers.is_empty()
             && self.closing.is_empty()
             && self.app.is_none()
+            && self.slide.is_none()
             && let Some(stats) = self.stats.lock().unwrap().take()
         {
             info!(
@@ -575,7 +654,11 @@ impl Motion {
     /// Count a rendered frame.
     pub fn frame(&self, now: Instant) {
         let moves = |motion: &LayerMotion| !matches!(motion.phase, Phase::Waiting);
-        if self.closing.is_empty() && self.app.is_none() && !self.layers.iter().any(moves) {
+        if self.closing.is_empty()
+            && self.app.is_none()
+            && self.slide.is_none()
+            && !self.layers.iter().any(moves)
+        {
             return;
         }
         let mut stats = self.stats.lock().unwrap();
@@ -715,6 +798,7 @@ impl Motion {
     /// The finger that moves the application is `distance` above the bottom edge, as a part of the
     /// output height.
     pub fn move_app(&mut self, output: &Output, distance: f64) {
+        self.slide = None;
         self.app = Some(AppMotion {
             output: output.clone(),
             phase: AppPhase::Following(distance),
@@ -746,17 +830,92 @@ impl Motion {
         }
     }
 
+    /// The finger slides along the gesture bar: `offset` is how far the application on screen is to
+    /// the right of its place, in pages.
+    pub fn slide(&mut self, output: &Output, offset: f64) {
+        match self.slide.as_mut().filter(|slide| slide.output == *output) {
+            Some(slide) => slide.phase = SlidePhase::Following(offset),
+            None => {
+                self.app = None;
+                self.slide = Some(Slide {
+                    output: output.clone(),
+                    pages: Vec::new(),
+                    phase: SlidePhase::Following(offset),
+                });
+            }
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Set what is beside the application on screen.
+    pub fn set_pages(&mut self, pages: Vec<Page>) {
+        if let Some(slide) = self.slide.as_mut() {
+            slide.pages = pages;
+        }
+    }
+
+    /// How far the application on screen is from its place if the last slide has not settled yet.
+    pub fn slide_offset(&self, output: &Output) -> f64 {
+        self.slide
+            .as_ref()
+            .filter(|slide| slide.output == *output)
+            .map_or(0.0, |slide| slide.value(Instant::now()))
+    }
+
+    /// Let go. If the application at `side` is on screen now, `left` is the one that was there
+    /// before. `velocity` is in pages per second.
+    pub fn release_slide(&mut self, left: Option<Page>, velocity: f64) {
+        let now = Instant::now();
+        if let Some(slide) = self.slide.as_mut() {
+            let mut from = slide.value(now);
+            if let Some(page) = left {
+                from -= page.side as f64;
+                slide.pages = vec![page];
+            }
+            slide.phase = SlidePhase::Settling(Glide::new(from, 0.0, velocity, now));
+        }
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The applications beside the one on screen, and where to draw them.
+    pub fn pages(
+        &self,
+        output: &Output,
+        now: Instant,
+    ) -> impl Iterator<Item = (&Page, Placement)> + '_ {
+        let size = output.geometry().size.as_logical();
+        self.slide
+            .as_ref()
+            .filter(|slide| slide.output == *output)
+            .into_iter()
+            .flat_map(move |slide| {
+                let offset = slide.value(now);
+                slide.pages.iter().map(move |page| {
+                    // All of them have the same size, so the one on screen decides about it.
+                    let mut placement = page_placement(size, offset);
+                    placement.offset.x +=
+                        page.side as f64 * (size.w as f64 * placement.scale + PAGE_GAP);
+                    (page, placement)
+                })
+            })
+    }
+
     /// Where to draw the windows on `output` while a finger moves them.
     pub fn app_placement(&self, output: &Output, now: Instant) -> Option<Placement> {
+        let size = output.geometry().size.as_logical();
+        if let Some(slide) = self.slide.as_ref().filter(|slide| slide.output == *output) {
+            return Some(page_placement(size, slide.value(now)));
+        }
         let app = self.app.as_ref().filter(|app| app.output == *output)?;
-        Some(app_placement(
-            output.geometry().size.as_logical(),
-            app.value(now),
-        ))
+        Some(app_placement(size, app.value(now)))
     }
 
     pub fn moves_app(&self, output: &Output) -> bool {
         self.app.as_ref().is_some_and(|app| app.output == *output)
+            || self
+                .slide
+                .as_ref()
+                .is_some_and(|slide| slide.output == *output)
     }
 
     /// Must be called while the surface is still in the layer map of `output`.
@@ -934,6 +1093,26 @@ mod tests {
             let bottom = app.center.y + 400.0 * app.scale + app.offset.y;
             assert!((bottom - 800.0 * (1.0 - distance)).abs() < 1e-6);
             assert!(app.center.y - 400.0 * app.scale + app.offset.y >= 0.0);
+        }
+    }
+
+    #[test]
+    fn pages_do_not_overlap() {
+        let size = Size::new(1280, 800);
+        assert_eq!(
+            page_placement(size, 0.0),
+            Placement {
+                center: Point::new(640.0, 400.0),
+                ..Placement::REST
+            }
+        );
+        // Letting go swaps the roles of the two pages, which must not show.
+        for offset in [0.05, 0.3, 0.7, 0.95] {
+            let page = page_placement(size, offset);
+            let left = page.offset.x - (1280.0 * page.scale + PAGE_GAP);
+            let after = page_placement(size, offset - 1.0);
+            assert!((left - after.offset.x).abs() < 1e-6);
+            assert_eq!(page.scale, after.scale);
         }
     }
 

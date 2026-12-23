@@ -1,5 +1,5 @@
 use crate::{
-    shell::{CosmicSurface, MinimizedWindow, Shell, Trigger, element::CosmicMapped},
+    shell::{CosmicSurface, MinimizedWindow, Shell, Trigger, element::CosmicMapped, tablet},
     state::{Common, State},
     utils::prelude::*,
     wayland::{
@@ -286,6 +286,16 @@ impl Shell {
         let target = target.into();
         if target.is_minimized() {
             return;
+        }
+
+        if tablet::mode() {
+            let window = match &target {
+                FocusTarget::Window(mapped) => mapped.active_window(),
+                FocusTarget::Fullscreen(surface) => surface.clone(),
+            };
+            let window = self.main_window(&window);
+            self.use_order.retain(|window| window.alive());
+            self.use_order.focused(window);
         }
 
         // update FocusStack and notify layouts about new focus (if any window)
