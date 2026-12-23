@@ -1634,6 +1634,7 @@ impl Common {
                     state.capabilities.replace(tablet::capabilities());
                 });
             }
+            shell_ref.arrange_for_tablet_mode(&self.event_loop_handle);
             // The title bar of maximized windows appears or disappears, which changes their size.
             // This also sends the configure events.
             shell_ref.workspaces.recalculate();
@@ -3307,6 +3308,73 @@ impl Shell {
         wants_focus.then(|| pending.surface.into())
     }
 
+    /// The tablet mode was turned on or off while there are windows. Applications fill the screen
+    /// or become ordinary windows.
+    fn arrange_for_tablet_mode(&mut self, loop_handle: &LoopHandle<'static, State>) {
+        let seat = self.seats.last_active().clone();
+        if tablet::mode() {
+            // Nothing in tablet mode shows minimized windows.
+            let minimized = self
+                .workspaces
+                .spaces()
+                .flat_map(|workspace| &workspace.minimized_windows)
+                .filter_map(|minimized| minimized.windows().next())
+                .collect::<Vec<_>>();
+            for window in minimized {
+                self.unminimize_request(&window, &seat, loop_handle);
+            }
+        }
+
+        let mut windows = Vec::new();
+        for workspace in self.workspaces.spaces() {
+            // From bottom to top, to keep the order
+            let mapped = workspace.mapped().cloned().collect::<Vec<_>>();
+            windows.extend(mapped.into_iter().rev().map(|m| (m, workspace.handle)));
+        }
+        let mut taken = Vec::new();
+        for (mapped, handle) in windows {
+            let window = mapped.active_window();
+            if tablet::opens_maximized(&window) {
+                self.maximize_request(&mapped, &seat, false, loop_handle, ModalBehavior::Ignore);
+                continue;
+            }
+            let Some(workspace) = self.workspaces.space_for_handle_mut(&handle) else {
+                continue;
+            };
+            let zone = layer_map_for_output(&workspace.output)
+                .window_zone()
+                .as_local();
+            if tablet::is_alone(&window) {
+                if workspace.floating_layer.mapped().any(|m| *m == mapped) {
+                    workspace.floating_layer.map_centered_on(mapped, zone);
+                }
+            } else if !tablet::mode() {
+                if let Some(state) = mapped.maximized_state.lock().unwrap().as_mut() {
+                    // It may come from another orientation, and all applications that were opened
+                    // in tablet mode have the same.
+                    let geometry = &mut state.original_geometry;
+                    geometry.size.w = geometry.size.w.min(zone.size.w);
+                    geometry.size.h = geometry.size.h.min(zone.size.h);
+                    let end = zone.loc + (zone.size - geometry.size).to_point();
+                    geometry.loc = geometry.loc.constrain(Rectangle::from_extremities(
+                        zone.loc,
+                        end + Point::from((1, 1)),
+                    ));
+                    while taken.contains(&(handle, geometry.loc)) {
+                        let next = geometry.loc + Point::from((32, 32));
+                        if next.x > end.x || next.y > end.y {
+                            break;
+                        }
+                        geometry.loc = next;
+                    }
+                    taken.push((handle, geometry.loc));
+                }
+                workspace.unmaximize_request(&mapped);
+            }
+        }
+        self.update_active();
+    }
+
     /// Switch to a workspace without the usual animation, something else moves the windows.
     pub fn activate_at_once(
         &mut self,
@@ -4123,11 +4191,11 @@ impl Shell {
 
         if tablet::mode()
             && !matches!(start_data, GrabStartData::Pointer(_))
-            && self
-                .element_for_surface(surface)
-                .is_none_or(|mapped| mapped.is_maximized(true))
+            && self.element_for_surface(surface).is_none_or(|mapped| {
+                mapped.is_maximized(true) || tablet::is_app(&mapped.active_window())
+            })
         {
-            // A finger must not pull a maximized or fullscreen window off the screen.
+            // A finger must not pull an application off the screen.
             return None;
         }
 

@@ -11,7 +11,7 @@
 //!   takes out of fullscreen in browsers and video players.
 
 use crate::{
-    shell::{SeatExt, focus::target::KeyboardFocusTarget, layout::is_dialog, motion::Style},
+    shell::{SeatExt, focus::target::KeyboardFocusTarget, motion::Style, tablet::is_app},
     state::State,
     wayland::handlers::xdg_shell::PopupGrabData,
 };
@@ -62,9 +62,7 @@ impl State {
             self.run_edge_swipe_action(EdgeSwipeAction::WorkspaceOverview, seat, time);
         } else {
             let keys: &[Keycode] = match seat.get_keyboard().and_then(|k| k.current_focus()) {
-                Some(KeyboardFocusTarget::Element(mapped))
-                    if !is_dialog(&mapped.active_window()) =>
-                {
+                Some(KeyboardFocusTarget::Element(mapped)) if is_app(&mapped.active_window()) => {
                     &[KEY_LEFTALT, KEY_LEFT]
                 }
                 Some(_) => &[KEY_ESC],

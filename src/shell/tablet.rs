@@ -5,14 +5,15 @@
 //! The setting is process-wide, because it is needed deep inside window elements that have no
 //! access to the config.
 
-use super::{CosmicSurface, layout};
+use super::CosmicSurface;
 use cosmic_comp_config::{CosmicCompConfig, EdgeSwipeAction};
 use smithay::{
     backend::input::{InputBackend, InputEvent},
-    desktop::{LayerMap, LayerSurface},
+    desktop::{LayerMap, LayerSurface, WindowSurface},
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
     utils::{Logical, Rectangle},
     wayland::shell::wlr_layer::Anchor,
+    xwayland::xwm::WmWindowType,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -112,9 +113,43 @@ pub fn capabilities() -> Vec<WmCapabilities> {
     }
 }
 
-/// Normal windows fill the screen. Dialogs, windows with a parent and windows of a fixed size float.
+/// Whether a window is an application of its own. The others belong to one and float above it:
+/// windows with a parent, modal dialogs, and what X11 clients use for menus and the like.
+pub fn is_app(window: &CosmicSurface) -> bool {
+    match window.0.underlying_surface() {
+        WindowSurface::Wayland(toplevel) => {
+            toplevel.parent().is_none() && !window.is_modal_dialog()
+        }
+        WindowSurface::X11(surface) => {
+            !surface.is_override_redirect()
+                && !surface.is_modal()
+                && surface.is_transient_for().is_none()
+                && matches!(
+                    surface.window_type(),
+                    None | Some(
+                        WmWindowType::Normal
+                            | WmWindowType::Dialog
+                            | WmWindowType::Utility
+                            | WmWindowType::Splash
+                    )
+                )
+        }
+    }
+}
+
+fn has_fixed_size(window: &CosmicSurface) -> bool {
+    let min_size = window.min_size_without_ssd();
+    min_size.is_some() && min_size == window.max_size_without_ssd()
+}
+
+/// Applications fill the screen if they can.
 pub fn opens_maximized(window: &CosmicSurface) -> bool {
-    mode() && !layout::is_dialog(window)
+    mode() && is_app(window) && !has_fixed_size(window)
+}
+
+/// An application that cannot fill the screen is alone on it, nothing behind it is visible.
+pub fn is_alone(window: &CosmicSurface) -> bool {
+    mode() && is_app(window) && has_fixed_size(window)
 }
 
 /// Remember whether the user currently works with a finger or with a mouse or keyboard.

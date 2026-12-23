@@ -44,6 +44,7 @@ use crate::{
         },
         grabs::{GrabStartData, ReleaseMode, ResizeEdge},
         motion::{Glide, Style},
+        tablet,
     },
     state::State,
     utils::{prelude::*, tween::EaseRectangle},
@@ -821,14 +822,30 @@ impl FloatingLayout {
         self.space.element_geometry(elem).map(RectExt::as_local)
     }
 
+    /// What is on screen, from top to bottom. In tablet mode an application that does not fill the
+    /// screen hides everything below it.
+    fn visible(&self) -> impl Iterator<Item = &CosmicMapped> {
+        let top_app = tablet::mode()
+            .then(|| {
+                self.mapped()
+                    .find(|mapped| tablet::is_app(&mapped.active_window()))
+            })
+            .flatten()
+            .filter(|mapped| tablet::is_alone(&mapped.active_window()));
+        let mut hidden = false;
+        self.mapped().take_while(move |mapped| {
+            let is_visible = !hidden;
+            hidden |= top_app == Some(*mapped);
+            is_visible
+        })
+    }
+
     pub fn popup_element_under(
         &self,
         location: Point<f64, Local>,
         seat: &Seat<State>,
     ) -> Option<KeyboardFocusTarget> {
-        self.space
-            .elements()
-            .rev()
+        self.visible()
             .map(|e| {
                 (
                     e,
@@ -862,9 +879,7 @@ impl FloatingLayout {
         location: Point<f64, Local>,
         seat: &Seat<State>,
     ) -> Option<KeyboardFocusTarget> {
-        self.space
-            .elements()
-            .rev()
+        self.visible()
             .map(|e| {
                 (
                     e,
@@ -898,9 +913,7 @@ impl FloatingLayout {
         location: Point<f64, Local>,
         seat: &Seat<State>,
     ) -> Option<(PointerFocusTarget, Point<f64, Local>)> {
-        self.space
-            .elements()
-            .rev()
+        self.visible()
             .map(|e| {
                 (
                     e,
@@ -931,9 +944,7 @@ impl FloatingLayout {
         location: Point<f64, Local>,
         seat: &Seat<State>,
     ) -> Option<(PointerFocusTarget, Point<f64, Local>)> {
-        self.space
-            .elements()
-            .rev()
+        self.visible()
             .map(|e| {
                 (
                     e,
@@ -1424,7 +1435,15 @@ impl FloatingLayout {
             .into_iter()
         {
             mapped.set_bounds(geometry.size.as_logical());
-            let prev = self.space.element_geometry(&mapped).map(RectExt::as_local);
+            let mut prev = self.space.element_geometry(&mapped).map(RectExt::as_local);
+            if let Some(prev) = prev.as_mut()
+                && !mapped.latest_size_committed()
+                && let Some(size) = mapped.pending_size()
+            {
+                // The client has not followed yet, for example after it was unmaximized. Do not
+                // ask it to keep its old size.
+                prev.size = size.as_local();
+            }
 
             let window_geometry = if mapped.is_maximized(true) {
                 geometry
@@ -1515,7 +1534,7 @@ impl FloatingLayout {
 
     /// How visible the maximized windows are, `None` if there are none.
     pub fn maximized_openness(&self) -> Option<f32> {
-        self.mapped()
+        self.visible()
             .filter(|mapped| mapped.is_maximized(true))
             .map(|mapped| self.openness(mapped).clamp(0.0, 1.0) as f32)
             .reduce(f32::max)
@@ -1582,7 +1601,7 @@ impl FloatingLayout {
             .iter()
             .filter(|(_, anim)| matches!(anim, Animation::Minimize { .. }))
             .map(|(elem, _)| elem)
-            .chain(self.space.elements().rev())
+            .chain(self.visible())
         {
             let (geometry, alpha) = self
                 .animations
@@ -1637,7 +1656,7 @@ impl FloatingLayout {
             .iter()
             .filter(|(_, anim)| matches!(anim, Animation::Minimize { .. }))
             .map(|(elem, _)| elem)
-            .chain(self.space.elements().rev())
+            .chain(self.visible())
         {
             let (geometry, alpha) = self
                 .animations

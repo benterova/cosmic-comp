@@ -335,7 +335,7 @@ impl Shell {
         }
     }
 
-    fn update_active(&mut self) {
+    pub(super) fn update_active(&mut self) {
         // update activate status
         let focused_windows = self
             .seats
@@ -534,7 +534,8 @@ fn raise_modal_with_ancestors(floating_layer: &mut FloatingLayout, focused: &Cos
     let mut root = focused.clone();
     // X11 `WM_TRANSIENT_FOR` is not validated and can form a cycle
     let mut visited: SmallVec<[CosmicMapped; 4]> = smallvec![focused.clone()];
-    while root.active_window().is_modal_dialog() {
+    // In tablet mode every window with a parent stays with it when another application was on top.
+    while tablet::mode() || root.active_window().is_modal_dialog() {
         let window = root.active_window();
         let Some(parent) = floating_layer
             .mapped()

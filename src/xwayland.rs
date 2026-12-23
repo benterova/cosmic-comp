@@ -1147,6 +1147,9 @@ impl XwmHandler for State {
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let mut shell = self.common.shell.write();
         if let Some(mapped) = shell.element_for_surface(&window).cloned() {
+            if crate::shell::tablet::keeps_maximized() {
+                return;
+            }
             shell.unmaximize_request(&mapped, ModalBehavior::Ignore);
         } else if let Some(pending) = shell
             .pending_windows
