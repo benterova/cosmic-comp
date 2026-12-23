@@ -36,7 +36,7 @@ use smithay::{
     backend::input::{InputTime, TouchSlot},
     input::{
         Seat,
-        touch::{DownEvent, MotionEvent},
+        touch::{DownEvent, MotionEvent, UpEvent},
     },
     output::Output,
     utils::{Point, Rectangle, SERIAL_COUNTER},
@@ -125,8 +125,9 @@ enum Follows {
     /// The application on screen, which gets out of the way. It is in its place with the finger
     /// at `start`.
     App { start: f64 },
-    /// Nothing, because the home screen is there already
-    Home,
+    /// What the home screen makes of it, because it is there already. If it has got the finger, it
+    /// is `with_client`: it pulls up the sheet with all applications.
+    Home { with_client: bool },
     /// The arrow at the left or the right edge
     Back,
     /// The application on screen and those beside it. With the finger at `start` the first one
@@ -385,7 +386,7 @@ impl State {
             up.add(time, position, may_pause);
         }
         if swipe.done {
-            self.edge_swipe_track();
+            self.edge_swipe_track(time);
             return true;
         }
         if swipe.edge == Edge::Bottom && tablet::bar() {
@@ -416,7 +417,7 @@ impl State {
                         Edge::Top => Tracking::new(Follows::Sheet),
                         Edge::Left | Edge::Right => Tracking::new(Follows::Back),
                         _ if goes_home && shell.shows_home(output, &seat) => {
-                            Tracking::new(Follows::Home)
+                            Tracking::new(Follows::Home { with_client: false })
                         }
                         _ => Tracking::new(Follows::App {
                             start: swipe.start.x,
@@ -425,8 +426,9 @@ impl State {
                     drop(shell);
                     if edge == Edge::Bottom {
                         self.edge_swipe_watch_rest();
+                        self.edge_swipe_to_home(time);
                     }
-                    self.edge_swipe_track();
+                    self.edge_swipe_track(time);
                     if edge != Edge::Top {
                         // What to do is known only when the finger is lifted or rests.
                         return true;
@@ -560,7 +562,7 @@ impl State {
         if let Some(swipe) = self.common.edge_swipe.as_mut() {
             swipe.tracking = Some(Tracking::new(follows));
         }
-        self.edge_swipe_track();
+        self.edge_swipe_track(time);
     }
 
     /// The finger has let go of the applications: settle on the one at `side`. `velocity` is in
@@ -588,7 +590,7 @@ impl State {
     }
 
     /// Move what follows the finger to where the finger is.
-    fn edge_swipe_track(&mut self) {
+    fn edge_swipe_track(&mut self, time: InputTime) {
         let can_go_up = self
             .common
             .edge_swipe
@@ -601,6 +603,14 @@ impl State {
             return;
         };
         let output = swipe.output.geometry().to_f64();
+        if let Follows::Home { with_client } = tracking.follows {
+            if with_client {
+                let (seat, slot, last) = (swipe.seat.clone(), swipe.slot, swipe.last);
+                self.move_client_touch(&seat, slot, last, time);
+            }
+            self.edge_swipe_paused();
+            return;
+        }
         let mut watch_rest = false;
         if let Follows::Pages { start, offset, .. } = tracking.follows
             && can_go_up
@@ -730,9 +740,10 @@ impl State {
         let paused = up.is_paused();
         let (seat, output) = (swipe.seat.clone(), swipe.output.clone());
         match tracking.follows {
-            Follows::Home if paused => {
-                // There is nothing that could follow the finger.
+            Follows::Home { .. } if paused => {
                 swipe.tracking = None;
+                // What the home screen has pulled up goes back below the row.
+                self.cancel_client_touches();
                 self.edge_swipe_overview(&seat, &output, (0.0, 0.0));
             }
             Follows::App { .. } => {
@@ -800,6 +811,7 @@ impl State {
         let now = Instant::now();
         let velocity = tracking.velocity(now);
         let (edge, seat, output) = (swipe.edge, swipe.seat.clone(), swipe.output.clone());
+        let slot = swipe.slot;
         if tracking.follows == Follows::Back {
             self.common.shell.write().motion.release_back();
             if !cancelled && tracking.goes_back(now) {
@@ -867,10 +879,33 @@ impl State {
             return;
         }
 
+        if let Follows::Home { with_client: true } = tracking.follows {
+            match target {
+                Target::Home | Target::Stay if !cancelled => {
+                    // The home screen decides by itself what becomes of its sheet.
+                    self.common.client_touches.remove(&slot);
+                    if let Some(touch) = seat.get_touch() {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        touch.up(self, &UpEvent { slot, time, serial });
+                        touch.frame(self);
+                    }
+                    return;
+                }
+                _ => self.cancel_client_touches(),
+            }
+        }
+
         let velocity = upwards / size.h;
         match target {
             Target::Recents => self.edge_swipe_overview(&seat, &output, (sideways, upwards)),
             Target::Home => match self.edge_swipe_action(edge, &output) {
+                EdgeSwipeAction::Home
+                    if matches!(tracking.follows, Follows::Home { .. })
+                        && home::shows_sheet(&output) =>
+                {
+                    // Out of all applications
+                    self.reset_home(&output);
+                }
                 EdgeSwipeAction::Home => self.go_home(&seat, &output, (sideways, upwards)),
                 action => {
                     self.edge_swipe_app_leaves(velocity);
@@ -883,6 +918,69 @@ impl State {
             }
         }
         self.backend.schedule_render(&output);
+    }
+
+    /// The finger moves up on the home screen, which gets it from here on.
+    fn edge_swipe_to_home(&mut self, time: InputTime) {
+        let Some(swipe) = self.common.edge_swipe.as_ref() else {
+            return;
+        };
+        let is_home =
+            (swipe.tracking.as_ref()).is_some_and(|t| matches!(t.follows, Follows::Home { .. }));
+        let (seat, output, slot) = (swipe.seat.clone(), swipe.output.clone(), swipe.slot);
+        let (start, last) = (swipe.start, swipe.last);
+        if !is_home || !tablet::motion() || home::shows_sheet(&output) {
+            return;
+        }
+        let under = State::surface_under(start, &output, &self.common.shell.read())
+            .map(|(target, pos)| (target, pos.as_logical()));
+        let Some(touch) = seat.get_touch().filter(|_| under.is_some()) else {
+            return;
+        };
+        if let Some(Tracking { follows, .. }) =
+            (self.common.edge_swipe.as_mut()).and_then(|swipe| swipe.tracking.as_mut())
+        {
+            *follows = Follows::Home { with_client: true };
+        }
+        self.common
+            .client_touches
+            .insert(slot, (seat.clone(), start.as_logical()));
+        touch.down(
+            self,
+            under,
+            &DownEvent {
+                slot,
+                location: start.as_logical(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        touch.frame(self);
+        self.move_client_touch(&seat, slot, last, time);
+    }
+
+    fn move_client_touch(
+        &mut self,
+        seat: &Seat<State>,
+        slot: TouchSlot,
+        position: Point<f64, Global>,
+        time: InputTime,
+    ) {
+        let location = position.as_logical();
+        // Another finger or the lock screen may have taken it back.
+        let Some(known) = self.common.client_touches.get_mut(&slot) else {
+            return;
+        };
+        known.1 = location;
+        if let Some(touch) = seat.get_touch() {
+            let event = MotionEvent {
+                slot,
+                location,
+                time,
+            };
+            touch.motion(self, None, &event);
+            touch.frame(self);
+        }
     }
 
     /// Stop holding the touch back and deliver it to whatever is below it.

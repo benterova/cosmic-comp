@@ -15,7 +15,7 @@ use smithay::{
     utils::{Logical, Point},
     wayland::{
         seat::WaylandFocus,
-        shell::wlr_layer::{KeyboardInteractivity, Layer},
+        shell::wlr_layer::{ExclusiveZone, KeyboardInteractivity, Layer},
     },
 };
 
@@ -40,6 +40,19 @@ pub fn exists(output: &Output) -> bool {
         && layer_map_for_output(output)
             .layers()
             .any(|layer| layer.namespace() == NAMESPACE)
+}
+
+/// Whether the home screen shows something above itself, such as the sheet with all applications. The
+/// home screen itself is the one surface that ignores the space of the panel and the gesture bar.
+/// What waits outside of the output, or is about to leave it, does not count.
+pub fn shows_sheet(output: &Output) -> bool {
+    let map = layer_map_for_output(output);
+    let middle = output.geometry().size.h / 2;
+    map.layers().any(|layer| {
+        layer.namespace() == NAMESPACE
+            && layer.cached_state().exclusive_zone != ExclusiveZone::DontCare
+            && (map.layer_geometry(layer)).is_some_and(|geometry| geometry.loc.y < middle)
+    })
 }
 
 impl Shell {
