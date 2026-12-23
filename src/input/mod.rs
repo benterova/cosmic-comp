@@ -1626,7 +1626,8 @@ impl State {
                     }
 
                     if let Some(surface) = focus_target.as_ref().and_then(|t| t.wl_surface()) {
-                        osk::touched(surface.id(), position.as_logical(), surface_top);
+                        let popup = touched.as_deref().is_some_and(osk::is_popup);
+                        osk::touched(surface.id(), position.as_logical(), surface_top, popup);
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();

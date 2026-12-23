@@ -5,6 +5,8 @@
 //! It opens when the user touches an application and that makes a text field active. A field that becomes active by
 //! itself, for example because an application has just started or its window came back to the front, does not open it.
 //! A tap on the line of a field that is active already opens it too: the client has nothing to tell us in that case.
+//! In a popup, such as the one of a browser extension, any tap does that while a field is active: applications report the
+//! line relative to the popup or to its window, so that it cannot be compared.
 //! It closes when the field is left, which includes every change of the keyboard focus: a client that has lost the focus
 //! can no longer tell us that its field is not active any more.
 
@@ -15,10 +17,14 @@ use smithay::{
         wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
             ContentHint, ContentPurpose,
         },
-        wayland_server::{Resource, backend::ObjectId},
+        wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Point, Rectangle},
-    wayland::text_input::TextInputSeat,
+    wayland::{
+        compositor::{get_parent, get_role},
+        shell::xdg::XDG_POPUP_ROLE,
+        text_input::TextInputSeat,
+    },
 };
 use std::{
     sync::Mutex,
@@ -44,10 +50,14 @@ struct Tap {
     start: Point<f64, Logical>,
     /// Top of the touched surface, in the same space as `start`
     top: f64,
+    popup: bool,
 }
 
 impl Tap {
     fn is_on_line_of(&self, cursor: Rectangle<i32, Logical>) -> bool {
+        if self.popup {
+            return true;
+        }
         let y = self.start.y - self.top;
         let top = f64::from(cursor.loc.y);
         let bottom = top + f64::from(cursor.size.h);
@@ -106,10 +116,19 @@ impl Policy {
 }
 
 /// A finger went down on this surface of an application or of the shell. `top` is where the surface starts.
-pub fn touched(surface: ObjectId, start: Point<f64, Logical>, top: f64) {
+pub fn touched(surface: ObjectId, start: Point<f64, Logical>, top: f64, popup: bool) {
     let mut policy = POLICY.lock().unwrap();
     policy.touched = Some((surface, Instant::now()));
-    policy.tap = Some(Tap { start, top });
+    policy.tap = Some(Tap { start, top, popup });
+}
+
+/// Whether the surface is an xdg popup or part of one
+pub fn is_popup(surface: &WlSurface) -> bool {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    get_role(&root) == Some(XDG_POPUP_ROLE)
 }
 
 pub fn moved(position: Point<f64, Logical>) {
@@ -229,12 +248,18 @@ mod tests {
         let tap = |y: f64| Tap {
             start: (300.0, y).into(),
             top: 27.0,
+            popup: false,
         };
         let cursor = Rectangle::new((150, 45).into(), (1, 20).into());
         assert!(tap(27.0 + 55.0).is_on_line_of(cursor));
         assert!(tap(27.0 + 45.0 - FIELD_MARGIN).is_on_line_of(cursor));
         assert!(!tap(27.0 + 15.0).is_on_line_of(cursor));
         assert!(!tap(400.0).is_on_line_of(cursor));
+        let in_popup = Tap {
+            popup: true,
+            ..tap(400.0)
+        };
+        assert!(in_popup.is_on_line_of(cursor));
         assert!(!tap(27.0).is_on_line_of(Rectangle::default()));
     }
 }
