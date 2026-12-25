@@ -7,12 +7,36 @@ use crate::{
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::element::Kind},
     desktop::WindowSurfaceType,
+    output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::Transform,
     wayland::{
-        compositor::with_states,
+        compositor::{SurfaceAttributes, SurfaceData, with_states},
         dmabuf::{DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
     },
 };
+
+/// Whether the display would have to turn the buffers of a surface by 90 or 270 degrees, which the
+/// planes can not do. Then it makes no sense to ask for buffers that fit a plane. Clients that turn
+/// their buffers along with the output are not affected.
+pub fn needs_quarter_turn(output: &Output, states: &SurfaceData) -> bool {
+    let buffer_transform = states
+        .cached_state
+        .get::<SurfaceAttributes>()
+        .current()
+        .buffer_transform;
+    is_quarter_turn(buffer_transform.into(), output.current_transform())
+}
+
+fn is_quarter_turn(buffer: Transform, output: Transform) -> bool {
+    let swaps_axes = |transform| {
+        matches!(
+            transform,
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+        )
+    };
+    swaps_axes(buffer) != swaps_axes(output)
+}
 
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
@@ -65,7 +89,9 @@ impl DmabufHandler for State {
         let feedback = kms_surface.feedback.get(&node)?.clone();
 
         Some(with_states(surface, |data| {
-            if is_fullscreen {
+            if needs_quarter_turn(&output, data) {
+                feedback.render_feedback
+            } else if is_fullscreen {
                 feedback.primary_scanout_feedback
             } else if frame_time_filter_fn(data) == Kind::ScanoutCandidate {
                 feedback
@@ -75,5 +101,22 @@ impl DmabufHandler for State {
                 feedback.render_feedback
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarter_turns() {
+        assert!(!is_quarter_turn(Transform::Normal, Transform::Normal));
+        assert!(!is_quarter_turn(Transform::Normal, Transform::_180));
+        assert!(is_quarter_turn(Transform::Normal, Transform::_90));
+        assert!(is_quarter_turn(Transform::Normal, Transform::_270));
+        // Turned by the client
+        assert!(!is_quarter_turn(Transform::_90, Transform::_90));
+        assert!(!is_quarter_turn(Transform::_270, Transform::_90));
+        assert!(is_quarter_turn(Transform::_90, Transform::Normal));
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     shell::{focus::target::PointerFocusTarget, motion},
     wayland::handlers::{
         background_effect::ComputedBlurRegionCachedState, compositor::frame_time_filter_fn,
-        corner_radius::surface_corners,
+        corner_radius::surface_corners, dmabuf::needs_quarter_turn,
     },
 };
 use std::{
@@ -875,7 +875,9 @@ impl CosmicSurface {
 
         self.0
             .send_dmabuf_feedback(output, primary_scan_out_output, |_, data| {
-                if is_fullscreen {
+                if needs_quarter_turn(output, data) {
+                    &feedback.render_feedback
+                } else if is_fullscreen {
                     &feedback.primary_scanout_feedback
                 } else if frame_time_filter_fn(data) == Kind::ScanoutCandidate {
                     feedback
