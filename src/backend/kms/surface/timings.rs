@@ -281,9 +281,13 @@ impl Timings {
         1.0 / (secs / self.previous_frames.len() as f64)
     }
 
-    pub fn next_presentation_time(&self, clock: &Clock<Monotonic>) -> Duration {
-        let mut now = clock.now().into();
+    /// The point in time, on the monotonic clock, when a frame drawn now can be on the screen. Zero if
+    /// that is unknown, or if VRR allows to show it at once.
+    pub fn next_presentation(&self, clock: &Clock<Monotonic>) -> Duration {
+        self.next_presentation_at(clock.now().into())
+    }
 
+    fn next_presentation_at(&self, now: Duration) -> Duration {
         let Some(refresh_interval_ns) = self.refresh_interval_ns else {
             return Duration::ZERO;
         };
@@ -295,22 +299,20 @@ impl Timings {
             return Duration::ZERO;
         };
         let refresh_interval_ns = refresh_interval_ns.get();
+        let refresh_interval = Duration::from_nanos(refresh_interval_ns);
 
         if now <= last_presentation_time {
-            // Got an early VBlank.
-            let orig_now = now;
-            now += Duration::from_nanos(refresh_interval_ns);
-
-            if now < last_presentation_time {
+            // Got an early VBlank. The last frame is not on the screen yet, so the next one follows it.
+            if now + refresh_interval < last_presentation_time {
                 // Not sure when this can happen.
                 error!(
-                    now = ?orig_now,
+                    ?now,
                     ?last_presentation_time,
                     "got a 2+ early VBlank, {:?} until presentation",
                     last_presentation_time - now,
                 );
-                now = last_presentation_time + Duration::from_nanos(refresh_interval_ns);
             }
+            return last_presentation_time + refresh_interval;
         }
 
         let since_last = now - last_presentation_time;
@@ -323,7 +325,7 @@ impl Timings {
         if self.vrr && to_next_ns > refresh_interval_ns {
             Duration::ZERO
         } else {
-            last_presentation_time + Duration::from_nanos(to_next_ns) - now
+            last_presentation_time + Duration::from_nanos(to_next_ns)
         }
     }
 
@@ -373,8 +375,9 @@ impl Timings {
         const MIN_MARGIN: Duration = Duration::from_millis(3);
         let baseline = MIN_MARGIN.max(Duration::from_nanos(refresh_interval.get() / 2));
 
-        let estimated_presentation_time = self.next_presentation_time(clock);
-        if estimated_presentation_time.is_zero() {
+        let now = clock.now().into();
+        let time_until_presentation = self.next_presentation_at(now).saturating_sub(now);
+        if time_until_presentation.is_zero() {
             return Duration::ZERO;
         }
 
@@ -392,10 +395,65 @@ impl Timings {
         }
 
         let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) else {
-            return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
+            return time_until_presentation.saturating_sub(baseline + BASE_SAFETY_MARGIN);
         };
 
         let margin = avg_submittime + BASE_SAFETY_MARGIN;
-        estimated_presentation_time.saturating_sub(margin)
+        time_until_presentation.saturating_sub(margin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFRESH: Duration = Duration::from_micros(11_111);
+    const LAST: Duration = Duration::from_secs(100);
+
+    fn timings(last: Option<Duration>, vrr: bool) -> Timings {
+        Timings {
+            refresh_interval_ns: NonZeroU64::new(REFRESH.as_nanos() as u64),
+            min_refresh_interval_ns: None,
+            vrr,
+            vendor: None,
+            pending_frame: None,
+            previous_frames: last
+                .map(|last| Frame {
+                    render_start: (last - REFRESH).into(),
+                    render_duration_elements: Duration::ZERO,
+                    render_duration_draw: Duration::ZERO,
+                    presentation_submitted: (last - REFRESH).into(),
+                    presentation_presented: last.into(),
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn next_presentation_is_a_point_in_time() {
+        let timings = timings(Some(LAST), false);
+        let soon = Duration::from_millis(1);
+        assert_eq!(timings.next_presentation_at(LAST + soon), LAST + REFRESH);
+        assert_eq!(
+            timings.next_presentation_at(LAST + 5 * REFRESH + soon),
+            LAST + 6 * REFRESH
+        );
+    }
+
+    #[test]
+    fn early_vblank_is_followed_by_one_refresh() {
+        let timings = timings(Some(LAST), false);
+        for early in [Duration::ZERO, Duration::from_millis(1), 3 * REFRESH] {
+            assert_eq!(timings.next_presentation_at(LAST - early), LAST + REFRESH);
+        }
+    }
+
+    #[test]
+    fn unknown_presentation_is_zero() {
+        assert!(timings(None, false).next_presentation_at(LAST).is_zero());
+        let vrr = timings(Some(LAST), true);
+        assert!(vrr.next_presentation_at(LAST + 2 * REFRESH).is_zero());
+        assert_eq!(vrr.next_presentation_at(LAST + REFRESH / 2), LAST + REFRESH);
     }
 }

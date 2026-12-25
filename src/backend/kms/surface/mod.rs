@@ -796,12 +796,14 @@ impl SurfaceThreadState {
         {
             let name = self.output.name();
             let message = if let Some(presentation_time) = presentation_time {
-                let misprediction_s =
-                    presentation_time.as_secs_f64() - estimated_presentation_time.as_secs_f64();
-                tracy_client::Client::running().unwrap().plot(
-                    self.presentation_misprediction_plot_name,
-                    misprediction_s * 1000.,
-                );
+                if !estimated_presentation_time.is_zero() {
+                    let misprediction_s =
+                        presentation_time.as_secs_f64() - estimated_presentation_time.as_secs_f64();
+                    tracy_client::Client::running().unwrap().plot(
+                        self.presentation_misprediction_plot_name,
+                        misprediction_s * 1000.,
+                    );
+                }
 
                 let now = Duration::from(now);
                 if presentation_time > now {
@@ -945,7 +947,7 @@ impl SurfaceThreadState {
             };
         }
 
-        let estimated_presentation = self.timings.next_presentation_time(&self.clock);
+        let estimated_presentation = self.timings.next_presentation(&self.clock);
         let render_start = self.timings.next_render_time(&self.clock);
 
         let timer = if render_start.is_zero() {
@@ -996,6 +998,7 @@ impl SurfaceThreadState {
         }
     }
 
+    /// `estimated_presentation` is a point in time on the monotonic clock, or zero if it is unknown.
     #[profiling::function]
     fn redraw(&mut self, estimated_presentation: Duration) -> Result<()> {
         let Some(compositor) = self.compositor.as_mut() else {
@@ -1438,6 +1441,7 @@ impl SurfaceThreadState {
         Ok(())
     }
 
+    /// `target_presentation_time` is a point in time on the monotonic clock, or zero if it is unknown.
     fn queue_estimated_vblank(&mut self, target_presentation_time: Duration, force: bool) {
         match mem::take(&mut self.state) {
             QueueState::Idle => unreachable!(),
