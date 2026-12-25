@@ -1235,6 +1235,21 @@ impl Motion {
         zone_changed
     }
 
+    /// Whether [`update`](Self::update) has something to do. Unlike
+    /// [`is_animating`](Self::is_animating) this changes nothing.
+    pub fn needs_update(&self) -> bool {
+        !self.layers.is_empty()
+            || !self.closing.is_empty()
+            || self.app.is_some()
+            || self.slide.is_some()
+            || self.recents.is_some()
+            || self.back.is_some()
+            || self.splash.is_some()
+            || self.menus.is_some()
+            || self.divider.is_some()
+            || self.stats.lock().unwrap().is_some()
+    }
+
     /// Count a rendered frame.
     pub fn frame(&self, now: Instant) {
         let moves = |motion: &LayerMotion| !matches!(motion.phase, Phase::Waiting);

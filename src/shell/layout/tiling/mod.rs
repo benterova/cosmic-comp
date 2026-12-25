@@ -2355,6 +2355,11 @@ impl TilingLayout {
         self.queue.animation_start.is_some()
     }
 
+    /// Every tree but the first one waits for its clients or is moved to.
+    pub fn needs_animation_update(&self) -> bool {
+        self.queue.trees.len() > 1
+    }
+
     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
         let mut clients = HashMap::new();
         let mut ready_trees = 0;

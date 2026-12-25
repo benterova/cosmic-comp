@@ -548,6 +548,12 @@ impl Workspace {
             || self.dirty.swap(false, Ordering::SeqCst)
     }
 
+    pub fn needs_animation_update(&self) -> bool {
+        self.fullscreen_surfaces.iter().any(|f| f.is_animating())
+            || self.tiling_layer.needs_animation_update()
+            || self.floating_layer.needs_animation_update()
+    }
+
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
         for f in self.fullscreen_surfaces.iter_mut() {
             if let Some(start) = f.start_at.as_ref() {

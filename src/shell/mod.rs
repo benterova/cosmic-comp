@@ -2517,6 +2517,15 @@ impl Shell {
             || self.loupe.as_ref().is_some_and(LoupeView::is_animating)
     }
 
+    /// Whether [`update_animations`](Self::update_animations) has something to do. Unlike
+    /// [`animations_going`](Self::animations_going) this changes nothing, so it can be asked at any
+    /// time.
+    pub fn needs_animation_update(&self) -> bool {
+        self.motion.needs_update()
+            || (self.workspaces.sets.values()).any(|set| set.sticky_layer.needs_animation_update())
+            || (self.workspaces.spaces()).any(|workspace| workspace.needs_animation_update())
+    }
+
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
         if self.motion.update(Instant::now()) {
             self.workspaces.recalculate();
