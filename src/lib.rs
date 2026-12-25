@@ -206,8 +206,11 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
         }
 
         // trigger routines
-        let clients = state.common.shell.write().update_animations();
-        {
+        // Only with something to do: writing waits until no frame is being put together, and that
+        // would hold back what clients are sent below.
+        let needs_update = state.common.shell.read().needs_animation_update();
+        if needs_update {
+            let clients = state.common.shell.write().update_animations();
             let dh = state.common.display_handle.clone();
             for client in clients.values() {
                 client_compositor_state(client).blocker_cleared(state, &dh);

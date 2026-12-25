@@ -65,7 +65,7 @@ use smithay::{
             RelativeMotionEvent,
         },
         tablet::{TabletDescriptor, TabletSeatTrait, tool},
-        touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent},
+        touch::{DownEvent, MotionEvent as TouchMotionEvent, TouchDownGrab, UpEvent},
     },
     output::Output,
     reexports::{
@@ -1703,13 +1703,21 @@ impl State {
                 }
             }
             InputEvent::TouchMotion { event, .. } => {
-                let shell = self.common.shell.write();
+                let shell = self.common.shell.read();
                 if let Some(seat) = shell
                     .seats
                     .for_device(&event.device(), &backend_id)
                     .cloned()
                 {
-                    self.common.idle_notifier_state.notify_activity(&seat);
+                    // The timers for being idle start again each time. A finger that lands or is
+                    // lifted always counts.
+                    let now = Instant::now();
+                    let is_known = (self.common.touch_activity.as_ref())
+                        .is_some_and(|(of, at)| *of == seat && now.duration_since(*at) < TOUCH_ACTIVITY);
+                    if !is_known {
+                        self.common.idle_notifier_state.notify_activity(&seat);
+                        self.common.touch_activity = Some((seat.clone(), now));
+                    }
                     let (output, position) = if matches!(&backend_id, InputBackendId::Ei(_)) {
                         let position =
                             smithay::backend::input::AbsolutePositionEvent::position_transformed(
@@ -1734,9 +1742,6 @@ impl State {
                             transform_output_mapped_position(&output, &event, shell.zoom_state());
                         (output, position)
                     };
-                    let under = State::surface_under(position, &output, &shell)
-                        .map(|(target, pos)| (target, pos.as_logical()));
-
                     std::mem::drop(shell);
 
                     if self.multi_touch_motion(event.slot(), position) {
@@ -1757,6 +1762,16 @@ impl State {
                         known.1 = position.as_logical();
                     }
                     let touch = seat.get_touch().unwrap();
+                    // Without a special grab everything goes to where the finger has landed.
+                    let is_plain =
+                        touch.with_grab(|_, grab| grab.is::<TouchDownGrab<State>>()) == Some(true);
+                    let under = if is_plain {
+                        None
+                    } else {
+                        let shell = self.common.shell.read();
+                        State::surface_under(position, &output, &shell)
+                            .map(|(target, pos)| (target, pos.as_logical()))
+                    };
                     touch.motion(
                         self,
                         under,
@@ -1836,7 +1851,6 @@ impl State {
                     .for_device(&event.device(), &backend_id)
                     .cloned();
                 if let Some(seat) = maybe_seat {
-                    self.common.idle_notifier_state.notify_activity(&seat);
                     self.multi_touch_frame(event.time());
                     let touch = seat.get_touch().unwrap();
                     touch.frame(self);
@@ -3529,6 +3543,9 @@ pub fn update_output_image_copy_cursor_position(
         }
     }
 }
+
+/// How often a finger that moves counts as activity
+const TOUCH_ACTIVITY: Duration = Duration::from_millis(500);
 
 const VOLUME_REPEAT_DELAY: Duration = Duration::from_millis(400);
 

@@ -1,7 +1,7 @@
-use std::{ops::ControlFlow, time::Instant};
+use std::ops::ControlFlow;
 
+use crate::shell::motion::{Settle, frame_now};
 use cosmic_comp_config::workspace::WorkspaceLayout;
-use crate::shell::motion::Settle;
 use keyframe::ease;
 use smithay::{
     desktop::{LayerSurface, PopupKind, PopupManager, layer_map_for_output},
@@ -261,7 +261,7 @@ fn render_input_order_internal<R: 'static>(
                         Settle,
                         0.0,
                         1.0,
-                        Instant::now().duration_since(*st).as_millis() as f32
+                        frame_now().duration_since(*st).as_millis() as f32
                             / ANIMATION_DURATION.as_millis() as f32,
                     ),
                 ),
@@ -275,7 +275,7 @@ fn render_input_order_internal<R: 'static>(
                     forward,
                 } => (
                     *forward,
-                    (spring.value_at(Instant::now().duration_since(*start)) as f32).clamp(0.0, 1.0),
+                    (spring.value_at(frame_now().duration_since(*start)) as f32).clamp(0.0, 1.0),
                 ),
             };
 

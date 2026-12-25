@@ -6,10 +6,13 @@
 //! stops telling it about the finger it has to say so, or the client may ignore every later touch.
 
 use super::InputBackendId;
-use crate::state::State;
+use crate::{shell::focus::target::PointerFocusTarget, state::State};
 use smithay::{
     backend::input::{InputTime, TouchSlot},
-    input::{Seat, touch::MotionEvent},
+    input::{
+        Seat,
+        touch::{MotionEvent, TouchDownGrab},
+    },
     utils::{Logical, Point},
 };
 use std::collections::HashMap;
@@ -28,6 +31,24 @@ impl State {
         self.edge_swipe_cancel();
         self.loupe_drop();
         self.cancel_client_touches();
+    }
+
+    /// Whether a finger that moves may change something the compositor draws, such as a window that
+    /// is dragged or a header bar. Clients ask for a frame themselves when they have drawn, and so do
+    /// the gestures that take a finger away from them.
+    ///
+    /// The backend asks this around a movement, which may begin or end a grab.
+    pub fn touch_needs_frame(&self) -> bool {
+        self.common.shell.read().seats.iter().any(|seat| {
+            let draws = seat.get_touch().and_then(|touch| {
+                touch.with_grab(|_, grab| {
+                    let is_plain = grab.is::<TouchDownGrab<State>>();
+                    let focus = grab.start_data().focus.as_ref();
+                    !is_plain || focus.is_some_and(|(target, _)| !is_client(target))
+                })
+            });
+            draws == Some(true)
+        })
     }
 
     pub fn cancel_client_touches(&mut self) {
@@ -64,5 +85,15 @@ impl State {
             self.common.touch_source = None;
             self.forget_touches();
         }
+    }
+}
+
+fn is_client(target: &PointerFocusTarget) -> bool {
+    match target {
+        PointerFocusTarget::WlSurface { .. } | PointerFocusTarget::X11Surface { .. } => true,
+        PointerFocusTarget::StackUI(_)
+        | PointerFocusTarget::WindowUI(_)
+        | PointerFocusTarget::ResizeFork(_)
+        | PointerFocusTarget::ZoomUI(_) => false,
     }
 }

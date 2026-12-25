@@ -65,7 +65,7 @@ use smithay::{
             with_surfaces_surface_tree,
         },
     },
-    input::{SeatState, pointer::CursorImageStatus},
+    input::{Seat, SeatState, pointer::CursorImageStatus},
     output::{Output, Scale, WeakOutput},
     reexports::{
         calloop::{LoopHandle, LoopSignal},
@@ -260,6 +260,8 @@ pub struct Common {
     /// Fingers currently on touchscreens
     pub touch_points: u32,
     pub client_touches: ClientTouches,
+    /// When a moving finger was last reported as activity
+    pub touch_activity: Option<(Seat<State>, Instant)>,
     pub multi_touch: MultiTouch,
     /// The finger that rests on a text field or moves its cursor
     pub loupe: Option<Loupe>,
@@ -820,6 +822,7 @@ impl State {
                 recents_touch: None,
                 touch_points: 0,
                 client_touches: Default::default(),
+                touch_activity: None,
                 multi_touch: Default::default(),
                 loupe: None,
                 loupe_lines: Default::default(),

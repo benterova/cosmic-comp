@@ -31,7 +31,9 @@ use smithay::{
 };
 use std::time::{Duration, Instant};
 
-/// How far beside the divider a finger can still take it
+/// How wide the divider is for a finger, with what is beside it
+const TOUCH_WIDTH: f64 = 44.0;
+/// How far beside the divider a finger can take it at least
 const REACH: f64 = 16.0;
 /// Where the divider comes to rest, as a part of the output
 const STOPS: [f64; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
@@ -41,6 +43,18 @@ const DISMISS: f64 = 0.18;
 const MOMENTUM: f64 = 0.15;
 /// How long the windows have to draw with their new size
 pub const RESIZE_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Where a finger takes the divider. The gap between the windows can be of any size.
+fn touch_area(mut divider: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
+    let reach = |thickness: f64| ((TOUCH_WIDTH - thickness) / 2.0).max(REACH);
+    let reach = match divider.size.w < divider.size.h {
+        true => Point::new(reach(divider.size.w), 0.0),
+        false => Point::new(0.0, reach(divider.size.h)),
+    };
+    divider.loc -= reach;
+    divider.size += (2.0 * reach.x, 2.0 * reach.y).into();
+    divider
+}
 
 /// The space between two rectangles that are beside or above each other
 pub fn between(a: Rectangle<f64, Logical>, b: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
@@ -478,15 +492,9 @@ impl Shell {
         if workspace.get_fullscreen(seat).is_some() {
             return false;
         }
-        workspace.divider().is_some_and(|(mut divider, _)| {
-            let reach = match divider.size.w < divider.size.h {
-                true => Point::new(REACH, 0.0),
-                false => Point::new(0.0, REACH),
-            };
-            divider.loc -= reach;
-            divider.size += (2.0 * reach.x, 2.0 * reach.y).into();
-            divider.contains(point)
-        })
+        workspace
+            .divider()
+            .is_some_and(|(divider, _)| touch_area(divider).contains(point))
     }
 }
 
@@ -826,6 +834,24 @@ mod tests {
         assert_eq!(settle(0.1, 0.0), 0.0);
         assert_eq!(settle(0.9, 0.0), 1.0);
         assert_eq!(settle(0.7, 2.0), 1.0);
+    }
+
+    #[test]
+    fn a_finger_can_take_the_divider() {
+        let rect = |x, y, w, h| Rectangle::<f64, Logical>::new((x, y).into(), (w, h).into());
+        assert_eq!(
+            touch_area(rect(636., 0., 8., 780.)),
+            rect(618., 0., 44., 780.)
+        );
+        assert_eq!(
+            touch_area(rect(0., 640., 800., 0.)),
+            rect(0., 618., 800., 44.)
+        );
+        // One that is wide itself still has something beside it.
+        assert_eq!(
+            touch_area(rect(630., 0., 20., 780.)),
+            rect(614., 0., 52., 780.)
+        );
     }
 
     #[test]

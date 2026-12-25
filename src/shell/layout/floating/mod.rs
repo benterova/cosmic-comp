@@ -6,13 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::shell::motion::{Settle, frame_now};
 use cosmic_comp_config::AppearanceConfig;
 use cosmic_settings_config::shortcuts::action::ResizeDirection;
-use crate::shell::motion::Settle;
-use keyframe::{
-    ease,
-    functions::EaseOutCubic,
-};
+use keyframe::{ease, functions::EaseOutCubic};
 use smallvec::SmallVec;
 use smithay::{
     backend::{
@@ -111,7 +108,7 @@ impl Animation {
         match self {
             Animation::Tiled { .. } | Animation::Shake { .. } => 1.0,
             Animation::Minimize { start, .. } => {
-                let percentage = Instant::now()
+                let percentage = frame_now()
                     .duration_since(*start)
                     .min(MINIMIZE_ANIMATION_DURATION)
                     .as_secs_f32()
@@ -119,14 +116,14 @@ impl Animation {
                 1.0 - ((percentage - 0.5).max(0.0) * 2.0)
             }
             Animation::Unminimize { start, .. } => {
-                let percentage = Instant::now()
+                let percentage = frame_now()
                     .duration_since(*start)
                     .min(MINIMIZE_ANIMATION_DURATION)
                     .as_secs_f32()
                     / MINIMIZE_ANIMATION_DURATION.as_secs_f32();
                 (percentage * 2.0).min(1.0)
             }
-            Animation::Open(glide) => glide.value(Instant::now()).clamp(0.0, 1.0) as f32,
+            Animation::Open(glide) => glide.value(frame_now()).clamp(0.0, 1.0) as f32,
         }
     }
 
@@ -156,7 +153,7 @@ impl Animation {
     ) -> Rectangle<i32, Local> {
         let (duration, target_rect) = match self {
             Animation::Shake { start, geometry } => {
-                let progress = Instant::now()
+                let progress = frame_now()
                     .duration_since(*start)
                     .min(SHAKE_ANIMATION_DURATION)
                     .as_secs_f32()
@@ -193,7 +190,7 @@ impl Animation {
             .copied()
             .unwrap_or(current_geometry);
         let start = *self.start();
-        let now = Instant::now();
+        let now = frame_now();
         let progress =
             now.duration_since(start).min(duration).as_secs_f64() / duration.as_secs_f64();
 
@@ -400,7 +397,7 @@ impl FloatingLayout {
     ) {
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let geometry = 
+        let geometry =
             tablet::maximized_geometry(&mapped.active_window(), layers.window_zone().as_local());
 
         mapped.set_bounds(geometry.size.as_logical());
@@ -1522,6 +1519,10 @@ impl FloatingLayout {
         self.dirty.swap(false, Ordering::SeqCst) || !self.animations.is_empty()
     }
 
+    pub fn needs_animation_update(&self) -> bool {
+        !self.animations.is_empty()
+    }
+
     pub fn update_animation_state(&mut self) {
         let was_empty = self.animations.is_empty();
         self.animations.retain(|_, anim| {
@@ -1558,7 +1559,7 @@ impl FloatingLayout {
     /// How far the animation of a window that has just been opened is, from 0 to 1.
     pub fn openness(&self, mapped: &CosmicMapped) -> f64 {
         match self.animations.get(mapped) {
-            Some(Animation::Open(glide)) => glide.value(Instant::now()),
+            Some(Animation::Open(glide)) => glide.value(frame_now()),
             _ => 1.0,
         }
     }
@@ -1702,7 +1703,7 @@ impl FloatingLayout {
                 let mut origin = original_geo.loc.as_logical().to_f64();
                 if let Animation::Open(glide) = anim {
                     let placement =
-                        Style::Grow.placement(geometry.as_logical(), glide.value(Instant::now()));
+                        Style::Grow.placement(geometry.as_logical(), glide.value(frame_now()));
                     scale = Scale::from(placement.scale);
                     origin = placement.center;
                 }
