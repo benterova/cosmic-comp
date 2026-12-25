@@ -337,6 +337,19 @@ impl BackdropShader {
             .clone()
     }
 
+    /// The part, seen from the element, that hides everything below it. Rounded corners take a strip
+    /// at the top and at the bottom away.
+    fn opaque_part(
+        size: Size<i32, Logical>,
+        radius: f32,
+        alpha: f32,
+    ) -> Option<Vec<Rectangle<i32, Logical>>> {
+        let corner = radius.ceil() as i32;
+        let height = size.h - 2 * corner;
+        (alpha >= 1.0 && height > 0)
+            .then(|| vec![Rectangle::new((0, corner).into(), (size.w, height).into())])
+    }
+
     pub fn element<R: AsGlowRenderer>(
         renderer: &R,
         key: impl Into<Key>,
@@ -350,6 +363,7 @@ impl BackdropShader {
             alpha,
             color,
         };
+        let opaque_part = Self::opaque_part(geo.size.as_logical(), radius, alpha);
 
         let user_data = Borrow::<GlesRenderer>::borrow(renderer.glow_renderer())
             .egl_context()
@@ -374,7 +388,7 @@ impl BackdropShader {
             let elem = PixelShaderElement::new(
                 shader,
                 geo.as_logical(),
-                None, // TODO
+                opaque_part.clone(),
                 alpha,
                 vec![
                     Uniform::new(
@@ -390,7 +404,7 @@ impl BackdropShader {
 
         let elem = &mut cache.get_mut(&key).unwrap().1;
         if elem.geometry(1.0.into()).to_logical(1) != geo.as_logical() {
-            elem.resize(geo.as_logical(), None);
+            elem.resize(geo.as_logical(), opaque_part);
         }
         elem.clone()
     }
@@ -1393,7 +1407,10 @@ fn splash_elements<R>(
         alpha,
     };
     (splash.icon).push_render_elements(renderer, center, scale, alpha, &mut |elem| {
-        push(CosmicMappedRenderElement::Window(elem.into()).into(), &at_icon)
+        push(
+            CosmicMappedRenderElement::Window(elem.into()).into(),
+            &at_icon,
+        )
     });
     let back = BackdropShader::element(
         renderer,
@@ -2007,4 +2024,22 @@ where
     );
 
     res.map(|res| (res, elements))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackdropShader;
+    use smithay::utils::Rectangle;
+
+    #[test]
+    fn opaque_part_of_backdrops() {
+        let part = |radius, alpha| BackdropShader::opaque_part((300, 100).into(), radius, alpha);
+        let all = Rectangle::from_size((300, 100).into());
+        assert_eq!(part(0.0, 1.0), Some(vec![all]));
+        assert_eq!(part(0.0, 0.99), None);
+        let middle = Rectangle::new((0, 13).into(), (300, 74).into());
+        assert_eq!(part(12.5, 1.0), Some(vec![middle]));
+        // Only round
+        assert_eq!(part(50.0, 1.0), None);
+    }
 }
