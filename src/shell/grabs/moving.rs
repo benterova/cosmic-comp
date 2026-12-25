@@ -10,6 +10,7 @@ use crate::{
         focus::target::{KeyboardFocusTarget, PointerFocusTarget},
         grabs::GrabType,
         layout::floating::TiledCorners,
+        motion::frame_now,
     },
     utils::prelude::*,
     wayland::protocols::toplevel_info::{toplevel_enter_output, toplevel_enter_workspace},
@@ -96,7 +97,7 @@ impl MoveGrabState {
     {
         let scale = if self.previous == ManagedLayer::Tiling {
             0.6 + ((1.0
-                - (Instant::now().duration_since(self.start).as_millis() as f64
+                - (frame_now().duration_since(self.start).as_millis() as f64
                     / RESCALE_ANIMATION_DURATION)
                     .min(1.0))
                 * 0.4)

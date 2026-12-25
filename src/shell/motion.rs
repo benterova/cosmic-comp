@@ -47,6 +47,8 @@ use smithay::{
     },
 };
 use std::{
+    cell::Cell,
+    marker::PhantomData,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -60,6 +62,36 @@ const STIFFNESS: f64 = 950.0;
 const EPSILON: f64 = 0.0001;
 /// How long clients get to do what they have been asked for.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+thread_local! {
+    static FRAME_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// While this exists, [`frame_now`] is the time at which the frame will be on screen.
+#[derive(Debug)]
+#[must_use]
+pub struct FrameTime(PhantomData<*const ()>);
+
+impl FrameTime {
+    /// Drawing starts at uneven moments, but frames are shown at even ones. What moves is drawn
+    /// where it belongs at `shown_at`, or it would judder although no frame is late.
+    pub fn set(shown_at: Instant) -> FrameTime {
+        FRAME_TIME.set(Some(shown_at));
+        FrameTime(PhantomData)
+    }
+}
+
+impl Drop for FrameTime {
+    fn drop(&mut self) {
+        FRAME_TIME.set(None);
+    }
+}
+
+/// The time for everything that is drawn. What starts, ends or measures a motion takes the real
+/// time.
+pub fn frame_now() -> Instant {
+    FRAME_TIME.get().unwrap_or_else(Instant::now)
+}
 
 /// Movement of a value to a target with a natural settle. Starting a new one from
 /// [`value`](Self::value) and [`velocity`](Self::velocity) interrupts it without a jump.
@@ -320,7 +352,7 @@ pub fn popup_placement(surface: &WlSurface, location: Point<f64, Logical>) -> (f
             return (0.0, 1.0);
         };
         popup.location = Some(location);
-        let openness = popup.glide.value(Instant::now());
+        let openness = popup.glide.value(frame_now());
         let placement = popup.style.placement(Rectangle::default(), openness);
         (placement.offset.y, placement.alpha)
     })
@@ -2183,6 +2215,18 @@ mod tests {
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn frames_are_drawn_for_the_time_they_are_shown() {
+        let shown_at = Instant::now() + ms(1000);
+        let frame = FrameTime::set(shown_at);
+        assert_eq!(frame_now(), shown_at);
+        // Other threads do not draw this frame.
+        let other = std::thread::spawn(frame_now).join().unwrap();
+        assert!(other < shown_at);
+        drop(frame);
+        assert!(frame_now() < shown_at);
     }
 
     #[test]

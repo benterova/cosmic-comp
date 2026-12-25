@@ -24,11 +24,11 @@ use crate::{
 use cosmic_comp_config::AppearanceConfig;
 use cosmic_comp_config::workspace::{OutputMatch, PinnedWorkspace};
 
+use crate::shell::motion::{Settle, frame_now};
 use cosmic::theme::CosmicTheme;
 use cosmic_protocols::workspace::v2::server::zcosmic_workspace_handle_v2::TilingState;
 use id_tree::Tree;
 use indexmap::IndexSet;
-use crate::shell::motion::Settle;
 use keyframe::ease;
 use smallvec::SmallVec;
 use smithay::backend::drm::DrmNode;
@@ -1721,7 +1721,7 @@ impl Workspace {
 
                 let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                     (Some(started), _) => {
-                        let duration = Instant::now().duration_since(started).as_secs_f64()
+                        let duration = frame_now().duration_since(started).as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1735,7 +1735,7 @@ impl Workspace {
                         )
                     }
                     (_, Some(ended)) => {
-                        let duration = Instant::now().duration_since(ended).as_secs_f64()
+                        let duration = frame_now().duration_since(ended).as_secs_f64()
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
@@ -1820,14 +1820,14 @@ impl Workspace {
             // floating surfaces
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, started) => {
-                    (1.0 - (Instant::now().duration_since(*started).as_millis()
+                    (1.0 - (frame_now().duration_since(*started).as_millis()
                         / ANIMATION_DURATION.as_millis()) as f32)
                         .max(0.0)
                         * 0.4
                         + 0.6
                 }
                 OverviewMode::Ended(_, ended) => {
-                    ((Instant::now().duration_since(*ended).as_millis()
+                    ((frame_now().duration_since(*ended).as_millis()
                         / ANIMATION_DURATION.as_millis()) as f32)
                         * 0.4
                         + 0.6
@@ -1860,13 +1860,12 @@ impl Workspace {
 
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, start) => Some(
-                    (Instant::now().duration_since(*start).as_millis() as f64 / 100.0).min(1.0)
-                        as f32,
+                    (frame_now().duration_since(*start).as_millis() as f64 / 100.0).min(1.0) as f32,
                 ),
                 OverviewMode::Active(_) => Some(1.0),
                 OverviewMode::Ended(_, ended) => Some(
-                    1.0 - (Instant::now().duration_since(*ended).as_millis() as f64 / 100.0)
-                        .min(1.0) as f32,
+                    1.0 - (frame_now().duration_since(*ended).as_millis() as f64 / 100.0).min(1.0)
+                        as f32,
                 ),
                 OverviewMode::None => None,
             };
@@ -1954,7 +1953,7 @@ impl Workspace {
 
             let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
                 (Some(started), _) => {
-                    let duration = Instant::now().duration_since(started).as_secs_f64()
+                    let duration = frame_now().duration_since(started).as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
@@ -1968,7 +1967,7 @@ impl Workspace {
                     )
                 }
                 (_, Some(ended)) => {
-                    let duration = Instant::now().duration_since(ended).as_secs_f64()
+                    let duration = frame_now().duration_since(ended).as_secs_f64()
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
@@ -2014,14 +2013,14 @@ impl Workspace {
             // floating surfaces
             let alpha = match &overview.0 {
                 OverviewMode::Started(_, started) => {
-                    (1.0 - (Instant::now().duration_since(*started).as_millis()
+                    (1.0 - (frame_now().duration_since(*started).as_millis()
                         / ANIMATION_DURATION.as_millis()) as f32)
                         .max(0.0)
                         * 0.4
                         + 0.6
                 }
                 OverviewMode::Ended(_, ended) => {
-                    ((Instant::now().duration_since(*ended).as_millis()
+                    ((frame_now().duration_since(*ended).as_millis()
                         / ANIMATION_DURATION.as_millis()) as f32)
                         * 0.4
                         + 0.6

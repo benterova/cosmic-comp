@@ -45,7 +45,7 @@ use tracing::error;
 
 use crate::{
     backend::render::element::AsGlowRenderer,
-    shell::grabs::GrabType,
+    shell::{grabs::GrabType, motion::frame_now},
     state::State,
     utils::{
         iced::{IcedElement, IcedRenderElement, Program},
@@ -112,7 +112,7 @@ impl OutputZoomState {
 
     pub fn animating_focal_point(&mut self) -> Point<f64, Local> {
         if let Some((old_point, start)) = self.previous_point.as_ref() {
-            let duration_since = Instant::now().duration_since(*start);
+            let duration_since = frame_now().duration_since(*start);
             if duration_since > ANIMATION_DURATION {
                 self.previous_point.take();
                 return self.focal_point;
@@ -142,7 +142,7 @@ impl OutputZoomState {
 
     pub fn animating_level(&self) -> f64 {
         if let Some((old_level, start)) = self.previous_level.as_ref() {
-            let percentage = Instant::now().duration_since(*start).as_millis() as f32
+            let percentage = frame_now().duration_since(*start).as_millis() as f32
                 / ANIMATION_DURATION.as_millis() as f32;
 
             ease(Linear, *old_level, self.level, percentage)

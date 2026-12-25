@@ -37,14 +37,11 @@ use crate::{
     },
 };
 
+use crate::shell::motion::{Settle, frame_now};
 use cosmic_comp_config::AppearanceConfig;
 use cosmic_settings_config::shortcuts::action::{FocusDirection, ResizeDirection};
 use id_tree::{InsertBehavior, MoveBehavior, Node, NodeId, NodeIdError, RemoveBehavior, Tree};
-use crate::shell::motion::Settle;
-use keyframe::{
-    ease,
-    functions::Linear,
-};
+use keyframe::{ease, functions::Linear};
 use smallvec::SmallVec;
 use smithay::{
     backend::{
@@ -3945,7 +3942,7 @@ impl TilingLayout {
             if *duration == Duration::ZERO {
                 1.0
             } else {
-                let now = Instant::now();
+                let now = frame_now();
                 let total = duration.as_millis() as f32;
                 let since = now.duration_since(animation_start).as_millis() as f32;
                 let percentage = since / total;
@@ -4108,7 +4105,7 @@ impl TilingLayout {
             .then(|| &self.queue.trees.front().unwrap().0);
 
         let percentage = if let Some(animation_start) = self.queue.animation_start {
-            let percentage = Instant::now().duration_since(animation_start).as_millis() as f32
+            let percentage = frame_now().duration_since(animation_start).as_millis() as f32
                 / duration.as_millis() as f32;
             ease(Settle, 0.0, 1.0, percentage)
         } else {

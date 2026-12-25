@@ -11,6 +11,7 @@ use std::{
 };
 use wayland_backend::server::ClientId;
 
+use crate::shell::motion::{Settle, frame_now};
 use crate::{
     shell::{
         element::CosmicStack, focus::FocusTarget, grabs::fullscreen_items,
@@ -33,7 +34,6 @@ use cosmic_config::ConfigSet;
 use cosmic_protocols::workspace::v2::server::zcosmic_workspace_handle_v2::TilingState;
 use cosmic_settings_config::shortcuts::action::{Direction, FocusDirection, ResizeDirection};
 use cosmic_settings_config::{shortcuts, window_rules::ApplicationException};
-use crate::shell::motion::Settle;
 use keyframe::ease;
 use smallvec::{SmallVec, smallvec};
 use smithay::{
@@ -168,13 +168,13 @@ impl OverviewMode {
     pub fn alpha(&self) -> Option<f32> {
         match self {
             OverviewMode::Started(_, start) => {
-                let percentage = Instant::now().duration_since(*start).as_millis() as f32
+                let percentage = frame_now().duration_since(*start).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 Some(ease(Settle, 0.0, 1.0, percentage))
             }
             OverviewMode::Active(_) => Some(1.0),
             OverviewMode::Ended(_, end) => {
-                let percentage = Instant::now().duration_since(*end).as_millis() as f32
+                let percentage = frame_now().duration_since(*end).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 if percentage < 1.0 {
                     Some(ease(Settle, 1.0, 0.0, percentage))
@@ -221,13 +221,13 @@ impl ResizeMode {
     pub fn alpha(&self) -> Option<f32> {
         match self {
             ResizeMode::Started(_, start, _) => {
-                let percentage = Instant::now().duration_since(*start).as_millis() as f32
+                let percentage = frame_now().duration_since(*start).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 Some(ease(Settle, 0.0, 1.0, percentage))
             }
             ResizeMode::Active(_, _) => Some(1.0),
             ResizeMode::Ended(end, _) => {
-                let percentage = Instant::now().duration_since(*end).as_millis() as f32
+                let percentage = frame_now().duration_since(*end).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 if percentage < 1.0 {
                     Some(ease(Settle, 1.0, 0.0, percentage))
