@@ -40,7 +40,7 @@ const DISMISS: f64 = 0.18;
 /// The way the divider would go on after it is let go, in seconds
 const MOMENTUM: f64 = 0.15;
 /// How long the windows have to draw with their new size
-const RESIZE_TIMEOUT: Duration = Duration::from_millis(600);
+pub const RESIZE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// The space between two rectangles that are beside or above each other
 pub fn between(a: Rectangle<f64, Logical>, b: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
@@ -587,6 +587,34 @@ impl State {
         } else if let (Some(first), Some(second)) = (current, older.or(newer)) {
             self.split_screen(seat, &output, [&first, &second]);
         }
+    }
+
+    /// The two applications on the card in the middle of the overview fill the output again, and get
+    /// a card each.
+    pub fn separate_recents(&mut self, output: &Output) {
+        let mut shell = self.common.shell.write();
+        let Some(window) = (shell.motion.recents_on(output))
+            .and_then(|recents| recents.middle_window())
+            .cloned()
+        else {
+            return;
+        };
+        let handle = (shell.split_screen_of(&window)).map(|(workspace, _)| workspace.handle);
+        if let Some(handle) = handle {
+            let front = shell.element_for_surface(&window).cloned();
+            shell.end_split_screen(
+                &handle,
+                front.as_ref(),
+                &mut self.common.workspace_state.update(),
+                &self.common.event_loop_handle,
+            );
+        }
+        if let Some(recents) = shell.motion.open_recents(output) {
+            recents.separate(&window, Instant::now());
+        }
+        shell.motion.redraw();
+        drop(shell);
+        self.backend.schedule_render(output);
     }
 
     /// Show two applications side by side, the first one on the left.

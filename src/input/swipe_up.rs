@@ -46,6 +46,8 @@ use tuning::*;
 const HORIZON: f64 = 100.0;
 /// A finger that was silent for longer than this had stopped.
 const STOPPED: f64 = 40.0;
+/// The fingers of a hand are lifted within this time. The speed is that of the first one.
+pub const LIFTING: f64 = 150.0;
 
 /// Where to go when the finger is lifted
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub struct SwipeUp {
     previous: Option<f64>,
     paused: bool,
     has_paused: bool,
+    /// When the first of several fingers was lifted, and the speed then
+    lifted: Option<(f64, (f64, f64))>,
 }
 
 fn millis(time: InputTime) -> f64 {
@@ -113,6 +117,7 @@ impl SwipeUp {
             previous: None,
             paused: false,
             has_paused: false,
+            lifted: None,
         }
     }
 
@@ -194,8 +199,22 @@ impl SwipeUp {
         (slope(points(|at| at.x)), -slope(points(|at| at.y)))
     }
 
+    /// One of several fingers is lifted. The others may follow at once.
+    pub fn finger_lifted(&mut self, time: InputTime) {
+        let now = millis(time);
+        if self.lifted.is_none_or(|(then, _)| now - then > LIFTING) {
+            self.lifted = None;
+            self.lifted = Some((now, self.release_speed(time)));
+        }
+    }
+
     /// The speed to the right and upwards when the finger is lifted
     pub fn release_speed(&self, time: InputTime) -> (f64, f64) {
+        if let Some((then, speed)) = self.lifted
+            && millis(time) - then <= LIFTING
+        {
+            return speed;
+        }
         match self.samples.back() {
             Some((last, _)) if millis(time) - last <= STOPPED => self.speed(),
             _ => (0.0, 0.0),
@@ -396,6 +415,18 @@ mod tests {
         assert_eq!(swipe.target(time, 100.0, 1280.0, false, true), Target::Stay);
         // Thrown back
         assert_eq!(swipe.target(time, -300.0, 1280.0, true, true), Target::Stay);
+    }
+
+    #[test]
+    fn fingers_are_lifted_one_after_the_other() {
+        let (mut swipe, time, _) = swipe(&[(640.0, 500.0, 0.0), (740.0, 495.0, 90.0)], false);
+        let after = |ms: u64| InputTime::from_micros(time.micros() + ms * 1000);
+        swipe.finger_lifted(time);
+        swipe.finger_lifted(after(60));
+        let target = |ms| swipe.target(after(ms), 100.0, 1280.0, true, true);
+        assert_eq!(target(100), Target::Beside(-1));
+        // The others have stayed.
+        assert_eq!(target(400), Target::Stay);
     }
 
     #[test]

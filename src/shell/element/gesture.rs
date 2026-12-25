@@ -103,6 +103,22 @@ impl AppLabel {
     }
 }
 
+/// The icon of an application that is starting
+pub type SplashIcon = Floating<SplashIconInternal>;
+
+impl SplashIcon {
+    /// `None` if there is no such application.
+    pub fn for_app(
+        app_id: &str,
+        output: &Output,
+        evlh: LoopHandle<'static, crate::state::State>,
+        theme: cosmic::Theme,
+    ) -> Option<SplashIcon> {
+        let program = SplashIconInternal(app_info(app_id)?.icon);
+        Some(Floating::from_program(program, output, evlh, theme))
+    }
+}
+
 /// A button in the overview
 pub type RowButton = Floating<RowButtonInternal>;
 
@@ -217,6 +233,31 @@ impl Program for BackArrowInternal {
     }
 }
 
+/// `icon` is a name in the icon theme or a path.
+fn app_icon(icon: &str, size: u16) -> icon::Icon {
+    match icon {
+        "" => icon::from_name("application-default").size(size).icon(),
+        path if path.starts_with('/') => icon::icon(icon::from_path(path.into())).size(size),
+        name => icon::from_name(name)
+            .size(size)
+            .fallback(Some(icon::IconFallback::Names(vec![
+                "application-default".into(),
+            ])))
+            .icon(),
+    }
+}
+
+#[derive(Debug)]
+pub struct SplashIconInternal(String);
+
+impl Program for SplashIconInternal {
+    type Message = ();
+
+    fn view(&self) -> cosmic::Element<'_, Self::Message> {
+        app_icon(&self.0, 96).into()
+    }
+}
+
 #[derive(Debug)]
 pub struct AppLabelInternal {
     app: AppInfo,
@@ -232,16 +273,7 @@ impl Program for AppLabelInternal {
             name.truncate(end);
             name.push('…');
         }
-        let icon = match self.app.icon.as_str() {
-            "" => icon::from_name("application-default").size(20).icon(),
-            path if path.starts_with('/') => icon(icon::from_path(path.into())).size(20),
-            name => icon::from_name(name)
-                .size(20)
-                .fallback(Some(icon::IconFallback::Names(vec![
-                    "application-default".into(),
-                ])))
-                .icon(),
-        };
+        let icon = app_icon(&self.app.icon, 20);
         let font = Font {
             weight: Weight::Medium,
             ..cosmic::font::default()

@@ -13,7 +13,7 @@
 //!
 //! [`swipe_up`]: super::swipe_up
 
-use super::swipe_up::{SwipeUp, Target, tuning};
+use super::swipe_up::{LIFTING, SwipeUp, Target, tuning};
 use crate::{
     backend::render::gesture_bar::shows_fullscreen,
     shell::{
@@ -33,6 +33,7 @@ use calloop::{
 use cosmic_comp_config::{EdgeSwipeAction, TouchEdgeSwipeConfig};
 use cosmic_settings_config::shortcuts;
 use smithay::{
+    desktop::layer_map_for_output,
     backend::input::{InputTime, TouchSlot},
     input::{
         Seat,
@@ -67,6 +68,7 @@ impl Edge {
         position: Point<f64, Global>,
         output: Rectangle<i32, Global>,
         zone: f64,
+        top_zone: f64,
         bottom_zone: f64,
     ) -> Option<Edge> {
         let output = output.to_f64();
@@ -82,6 +84,7 @@ impl Edge {
         .filter(|(edge, distance)| {
             let zone = match edge {
                 Edge::Bottom => bottom_zone,
+                Edge::Top => top_zone,
                 _ => zone,
             };
             (0.0..zone).contains(distance)
@@ -113,10 +116,23 @@ impl Edge {
 
 /// How far to move inward until something starts to follow the finger.
 const TRACKING_DISTANCE: f64 = 24.0;
+/// The same at the top edge, where nothing scrolls below the finger
+const TOP_DISTANCE: f64 = 14.0;
+/// Smallest zone at the top edge. A quick finger is first seen well inside the screen. With a panel
+/// at the top the whole panel is the zone: a tap there still reaches it.
+const TOP_ZONE: f64 = 28.0;
+/// The panel at the top has a long press, but no use for a finger that rests less than that.
+const TOP_HOLD_TIMEOUT: Duration = Duration::from_millis(450);
+/// At the top a finger may go this much further sideways than down. Thumbs move in an arc.
+const TOP_SLANT: f64 = 2.0;
+/// A finger that goes sideways first may still turn down within this distance.
+const TOP_SIDEWAYS: f64 = 48.0;
 /// The speed is measured over this time. A finger that rests longer has none.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(80);
 /// The finger is taken to go on for so many seconds when it is lifted.
 const LOOKAHEAD: f64 = 0.15;
+/// A pinch goes home when the application has lost this part of its size.
+const PINCH: f64 = 0.2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Follows {
@@ -128,6 +144,8 @@ enum Follows {
     /// The application on screen, which gets out of the way. It is in its place with the finger
     /// at `start`.
     App { start: f64 },
+    /// The application on screen, which gets smaller between several fingers
+    Pinch,
     /// What the home screen makes of it, because it is there already. If it has got the finger, it
     /// is `with_client`: it pulls up the sheet with all applications.
     Home { with_client: bool },
@@ -153,6 +171,8 @@ struct Tracking {
     samples: VecDeque<(Instant, f64)>,
     /// Whether letting go of the arrow goes back
     armed: bool,
+    /// When the first of several fingers was lifted, and the speed then
+    lifted: Option<(Instant, f64)>,
 }
 
 impl Tracking {
@@ -161,6 +181,7 @@ impl Tracking {
             follows,
             samples: VecDeque::new(),
             armed: false,
+            lifted: None,
         }
     }
 
@@ -177,6 +198,11 @@ impl Tracking {
 
     /// In the unit of the distance per second
     fn velocity(&self, now: Instant) -> f64 {
+        if let Some((then, velocity)) = self.lifted
+            && now.saturating_duration_since(then).as_secs_f64() * 1000.0 <= LIFTING
+        {
+            return velocity;
+        }
         let (Some((start, from)), Some((end, to))) = (self.samples.front(), self.samples.back())
         else {
             return 0.0;
@@ -191,6 +217,22 @@ impl Tracking {
     /// Whether the swipe goes through: where the finger would get in a moment decides.
     fn goes_through(&self, now: Instant) -> bool {
         self.distance() + LOOKAHEAD * self.velocity(now) > 0.12
+    }
+
+    /// One of several fingers is lifted. The others may follow at once.
+    fn finger_lifted(&mut self, now: Instant) {
+        let is_old = |(then, _): (Instant, f64)| {
+            now.saturating_duration_since(then).as_secs_f64() * 1000.0 > LIFTING
+        };
+        if self.lifted.is_none_or(is_old) {
+            self.lifted = None;
+            self.lifted = Some((now, self.velocity(now)));
+        }
+    }
+
+    /// Whether a pinch goes home.
+    fn pinches(&self, now: Instant) -> bool {
+        self.distance() + LOOKAHEAD * self.velocity(now) > PINCH
     }
 
     /// Whether the sheet that the finger pushes out goes away. One whose client has closed it
@@ -236,7 +278,13 @@ fn judge(edge: Edge, from: Point<f64, Global>, to: Point<f64, Global>, distance:
     let (inward, along) = edge.split(from, to);
     if inward.hypot(along) < JITTER {
         Verdict::Undecided
-    } else if inward <= along {
+    } else if edge == Edge::Top
+        && inward > -2.0 * JITTER
+        && inward * TOP_SLANT <= along
+        && along < TOP_SIDEWAYS
+    {
+        Verdict::Undecided
+    } else if inward * if edge == Edge::Top { TOP_SLANT } else { 1.0 } <= along {
         Verdict::Touch
     } else if inward >= distance {
         Verdict::Swipe
@@ -266,6 +314,10 @@ pub struct EdgeSwipe {
     last: Point<f64, Global>,
     /// It started on the gesture bar, where no client gets touches
     in_bar: bool,
+    /// It stands for several fingers that no client gets, anywhere on the screen
+    is_hand: bool,
+    /// They come closer to each other
+    is_pinch: bool,
     /// The action has run; ignore the finger until it is lifted
     done: bool,
     /// Set as long as something follows the finger
@@ -320,13 +372,21 @@ impl State {
         let bar = self.edge_swipe_bar(seat, output);
         let geometry = output.geometry();
         let zone = config.zone as f64;
+        let top_zone = {
+            let shell = self.common.shell.read();
+            let covered = shell
+                .active_space(output)
+                .is_some_and(|workspace| shows_fullscreen(&shell, output, workspace, seat));
+            let panel = layer_map_for_output(output).non_exclusive_zone().loc.y as f64;
+            if covered { zone.max(24.0) } else { zone.max(TOP_ZONE).max(panel.min(56.0)) }
+        };
         // A finger that comes in over the bezel is often first seen above the gesture bar.
         let bottom_zone = match bar {
             Some(BarArea::Alone) => zone.max(BAR_HEIGHT as f64 + 4.0),
             Some(BarArea::BelowKeyboard) => BAR_HEIGHT as f64,
             None => zone,
         };
-        let Some(edge) = Edge::at(position, geometry, zone, bottom_zone) else {
+        let Some(edge) = Edge::at(position, geometry, zone, top_zone, bottom_zone) else {
             return false;
         };
         let in_bar = bar.is_some()
@@ -346,7 +406,7 @@ impl State {
         } else {
             self.common
                 .event_loop_handle
-                .insert_source(Timer::from_duration(HOLD_TIMEOUT), |_, _, state| {
+                .insert_source(Timer::from_duration(if edge == Edge::Top { TOP_HOLD_TIMEOUT } else { HOLD_TIMEOUT }), |_, _, state| {
                     if let Some(swipe) = state.common.edge_swipe.as_mut() {
                         // The source is dropped by returning, so there is nothing left to remove.
                         swipe.hold_timer = None;
@@ -364,6 +424,8 @@ impl State {
             start: position,
             last: position,
             in_bar,
+            is_hand: false,
+            is_pinch: false,
             done: false,
             tracking: None,
             up: (edge == Edge::Bottom).then(|| SwipeUp::new(position, time)),
@@ -374,6 +436,102 @@ impl State {
             self.refresh_sight();
         }
         true
+    }
+
+    /// Several fingers do what one from the bottom edge does. `position` is their middle.
+    pub fn edge_swipe_fingers_down(
+        &mut self,
+        seat: &Seat<State>,
+        output: &Output,
+        position: Point<f64, Global>,
+        slot: TouchSlot,
+        time: InputTime,
+    ) {
+        self.common.edge_swipe = Some(EdgeSwipe {
+            seat: seat.clone(),
+            output: output.clone(),
+            slot,
+            edge: Edge::Bottom,
+            start: position,
+            last: position,
+            // Like there, nothing waits for them.
+            in_bar: true,
+            is_hand: true,
+            is_pinch: false,
+            done: false,
+            tracking: None,
+            up: Some(SwipeUp::new(position, time)),
+            hold_timer: None,
+        });
+        self.refresh_sight();
+    }
+
+    /// One of several fingers is lifted.
+    pub fn edge_swipe_finger_lifted(&mut self, time: InputTime) {
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        if let Some(up) = swipe.up.as_mut() {
+            up.finger_lifted(time);
+        }
+        if let Some(tracking) = swipe.tracking.as_mut() {
+            tracking.finger_lifted(Instant::now());
+        }
+    }
+
+    /// Several fingers around `middle` have come closer, to the part `scale` of their distance, and
+    /// have moved by `way`.
+    pub fn edge_swipe_pinch(
+        &mut self,
+        scale: f64,
+        middle: Point<f64, Global>,
+        way: Point<f64, Global>,
+        time: InputTime,
+    ) {
+        let tracks = (self.common.edge_swipe.as_ref())
+            .is_some_and(|swipe| self.edge_swipe_can_track(Edge::Bottom, &swipe.output));
+        let Some(swipe) = self.common.edge_swipe.as_mut() else {
+            return;
+        };
+        swipe.done = true;
+        swipe.is_pinch = true;
+        swipe.last = middle + way;
+        if let Some(up) = swipe.up.as_mut() {
+            up.add(time, swipe.last, false);
+        }
+        let mut shell = self.common.shell.write();
+        let output = &swipe.output;
+        let tracking = swipe.tracking.get_or_insert_with(|| {
+            Tracking::new(if tracks && shell.motion.has_sheet(output) {
+                Follows::Closing { gone: None }
+            } else if shell.shows_home(output, &swipe.seat) {
+                Follows::Home { with_client: false }
+            } else {
+                Follows::Pinch
+            })
+        });
+        tracking.add(Instant::now(), 1.0 - scale);
+        match tracking.follows {
+            Follows::Closing { .. } => shell.motion.push(output, tracking.distance()),
+            Follows::Pinch if tracks => {
+                let scale = scale.min(1.0);
+                let geometry = output.geometry().to_f64();
+                // What is between the fingers stays there.
+                let center = geometry.loc + geometry.size.downscale(2.0).to_point();
+                let offset = (middle - center).upscale(1.0 - scale) + way;
+                shell.motion.pinch_app(output, scale, offset.as_logical());
+                let page = (shell.motion.needs_main()).then(|| {
+                    let window = shell.app_on(shell.active_space(output)?, &swipe.seat)?;
+                    shell.page(&window, output, 0)
+                });
+                if let Some(page) = page {
+                    shell.motion.set_main(page);
+                }
+            }
+            _ => return,
+        }
+        drop(shell);
+        self.backend.schedule_render(&swipe.output);
     }
 
     /// Returns `true` if the motion belongs to a held back touch and must not reach clients.
@@ -404,6 +562,7 @@ impl State {
         if tracks {
             distance = distance.min(match swipe.edge {
                 Edge::Bottom => JITTER,
+                Edge::Top => TOP_DISTANCE,
                 _ => TRACKING_DISTANCE,
             });
         }
@@ -414,9 +573,10 @@ impl State {
             self.edge_swipe_track(time);
             return true;
         }
-        if swipe.edge == Edge::Bottom && tablet::bar() {
+        if swipe.edge == Edge::Bottom && (swipe.is_hand || tablet::bar()) {
             let (inward, along) = swipe.edge.split(swipe.start, position);
-            if along >= JITTER && along >= inward {
+            let sideways = if swipe.is_hand { inward.abs() } else { inward };
+            if along >= JITTER && along >= sideways {
                 self.edge_swipe_slide(time);
                 return true;
             }
@@ -424,6 +584,8 @@ impl State {
 
         match judge(swipe.edge, swipe.start, position, distance) {
             Verdict::Undecided => {}
+            // They may still turn around.
+            Verdict::Touch if swipe.is_hand => {}
             Verdict::Touch => self.edge_swipe_replay(time),
             Verdict::Swipe => {
                 swipe.done = true;
@@ -901,6 +1063,18 @@ impl State {
         let Some(up) = swipe.up.take() else {
             return;
         };
+        let pinches = swipe.is_pinch.then(|| !cancelled && tracking.pinches(now));
+        if pinches.is_some() && matches!(tracking.follows, Follows::Home { .. }) {
+            // It is there, but there may be something above it.
+            let is_covered = (self.common.shell.read().motion)
+                .has_layer(&output, &[Style::Grow, Style::Shrink]);
+            if pinches == Some(true) && is_covered {
+                self.go_home(&seat, &output, (0.0, 0.0));
+            } else if pinches == Some(true) && home::shows_sheet(&output) {
+                self.reset_home(&output);
+            }
+            return;
+        }
         let size = output.geometry().size.to_f64();
         // How far the application on screen is beside its place, only by this finger
         let (aside, left, right) = match tracking.follows {
@@ -918,9 +1092,11 @@ impl State {
             }
             _ => (0.0, false, false),
         };
-        let target = match cancelled {
-            true => Target::Stay,
-            false => up.target(time, aside, size.w, left, right),
+        let target = match pinches {
+            Some(true) => Target::Home,
+            Some(false) => Target::Stay,
+            None if cancelled => Target::Stay,
+            None => up.target(time, aside, size.w, left, right),
         };
         // Per second
         let (sideways, upwards) = up.release_speed(time);
@@ -994,7 +1170,8 @@ impl State {
             (swipe.tracking.as_ref()).is_some_and(|t| matches!(t.follows, Follows::Home { .. }));
         let (seat, output, slot) = (swipe.seat.clone(), swipe.output.clone(), swipe.slot);
         let (start, last) = (swipe.start, swipe.last);
-        if !is_home || !tablet::motion() || home::shows_sheet(&output) {
+        // Several fingers never get to a client.
+        if !is_home || swipe.is_hand || !tablet::motion() || home::shows_sheet(&output) {
             return;
         }
         let under = State::surface_under(start, &output, &self.common.shell.read())
@@ -1069,6 +1246,8 @@ impl State {
             start: position,
             last: position,
             in_bar: false,
+            is_hand: false,
+            is_pinch: false,
             done: true,
             tracking: Some(tracking),
             up: None,
@@ -1167,9 +1346,10 @@ impl State {
         }
 
         let mut shell = self.common.shell.write();
+        let icon = shell.icon_on_home(output, seat);
         shell.hide_windows(output);
         if tablet::motion() && covered.is_none() {
-            shell.motion.send_app_home(output, velocity);
+            shell.motion.send_app_home(output, velocity, icon);
         }
         let focus = shell.home_focus(output);
         drop(shell);
@@ -1238,7 +1418,7 @@ mod tests {
 
     #[test]
     fn finds_the_edge() {
-        let at = |x, y| Edge::at(p(x, y), output(), 16.0, 24.0);
+        let at = |x, y| Edge::at(p(x, y), output(), 16.0, 16.0, 24.0);
         assert_eq!(at(3.0, 400.0), Some(Edge::Left));
         assert_eq!(at(1277.0, 400.0), Some(Edge::Right));
         assert_eq!(at(640.0, 2.0), Some(Edge::Top));
@@ -1305,6 +1485,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pinch_needs_distance_or_speed() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let track = |samples: &[(u64, f64)]| {
+            let mut tracking = Tracking::new(Follows::Pinch);
+            for (ms, distance) in samples {
+                tracking.add(at(*ms), *distance);
+            }
+            tracking
+        };
+        assert!(track(&[(0, 0.0), (300, 0.3)]).pinches(at(800)));
+        assert!(!track(&[(0, 0.0), (300, 0.15)]).pinches(at(800)));
+        // Quick and short, with fingers that are lifted one after the other
+        let mut quick = track(&[(0, 0.0), (16, 0.05), (32, 0.12)]);
+        quick.finger_lifted(at(35));
+        quick.add(at(60), 0.12);
+        quick.finger_lifted(at(90));
+        assert!(quick.pinches(at(150)));
+        // Taken back
+        assert!(!track(&[(0, 0.5), (16, 0.45), (32, 0.35), (48, 0.25)]).pinches(at(50)));
+    }
+
+    #[test]
     fn there_is_a_soft_stop_without_a_neighbour() {
         assert_eq!(page_offset(0.4, true, false), 0.4);
         assert_eq!(page_offset(1.4, true, false), 1.0);
@@ -1312,6 +1515,18 @@ mod tests {
             assert!((0.0..0.12).contains(&page_offset(offset, false, true)));
             assert!((-0.12..0.0).contains(&page_offset(-offset, true, false)));
         }
+    }
+
+    #[test]
+    fn the_top_edge_is_forgiving() {
+        let from = p(600.0, 20.0);
+        let to = |x, y| judge(Edge::Top, from, p(x, y), TOP_DISTANCE);
+        assert_eq!(to(600.0, 36.0), Verdict::Swipe);
+        // A thumb that moves in an arc, and one that starts sideways
+        assert_eq!(to(625.0, 36.0), Verdict::Swipe);
+        assert_eq!(to(630.0, 24.0), Verdict::Undecided);
+        assert_eq!(to(655.0, 24.0), Verdict::Touch);
+        assert_eq!(to(600.0, 5.0), Verdict::Undecided);
     }
 
     #[test]

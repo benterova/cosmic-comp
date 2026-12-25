@@ -6,6 +6,7 @@
 //! access to the config.
 
 use super::CosmicSurface;
+use crate::utils::geometry::Local;
 use cosmic_comp_config::{CosmicCompConfig, EdgeSwipeAction};
 use smithay::{
     backend::input::{InputBackend, InputEvent},
@@ -35,6 +36,12 @@ pub fn set_mode(enabled: bool) -> bool {
 /// Whether windows and shell surfaces are animated, see [`motion`](super::motion).
 pub fn motion() -> bool {
     mode() && MOTION.load(Ordering::Relaxed)
+}
+
+/// Whether surfaces fade and slide when they come and go. The same language in desktop mode, where
+/// there are no gestures that move applications.
+pub fn effects() -> bool {
+    MOTION.load(Ordering::Relaxed)
 }
 
 pub fn set_motion(enabled: bool) {
@@ -137,6 +144,33 @@ pub fn is_app(window: &CosmicSurface) -> bool {
     }
 }
 
+/// Height of the bar that Brave draws at the top of an installed web application, in logical pixels.
+/// It has an icon, a title and a menu, and there is no setting to leave it out.
+const WEB_APP_BAR: i32 = 26;
+
+/// Whether this is the identifier of an installed web application of a Chromium browser, such as
+/// `brave-agimnkijcaahngcdmfeangaknmldooml-Default`. Its bar has the known height in Brave only.
+fn is_web_app(app_id: &str) -> bool {
+    app_id
+        .strip_prefix("brave-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(id, _)| id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p')))
+}
+
+/// Where a maximized `window` goes in the area for windows. The bar of a web application goes
+/// below the panel, which is drawn above windows and gets the touches there. Without a panel that
+/// is high enough the bar stays.
+pub fn maximized_geometry(
+    window: &CosmicSurface,
+    mut zone: Rectangle<i32, Local>,
+) -> Rectangle<i32, Local> {
+    if mode() && zone.loc.y >= WEB_APP_BAR && is_web_app(&window.app_id()) {
+        zone.loc.y -= WEB_APP_BAR;
+        zone.size.h += WEB_APP_BAR;
+    }
+    zone
+}
+
 fn has_fixed_size(window: &CosmicSurface) -> bool {
     let min_size = window.min_size_without_ssd();
     min_size.is_some() && min_size == window.max_size_without_ssd()
@@ -163,4 +197,18 @@ pub fn note_input<B: InputBackend>(event: &InputEvent<B>) {
 /// twice, and could hardly get the window back to full size.
 pub fn keeps_maximized() -> bool {
     mode() && TOUCH_USED_LAST.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_web_app;
+
+    #[test]
+    fn web_applications() {
+        assert!(is_web_app("brave-agimnkijcaahngcdmfeangaknmldooml-Default"));
+        assert!(is_web_app("brave-agimnkijcaahngcdmfeangaknmldooml-Profile_1"));
+        assert!(!is_web_app("brave-browser"));
+        assert!(!is_web_app("brave-www.youtube.com__-Default"));
+        assert!(!is_web_app("chrome-agimnkijcaahngcdmfeangaknmldooml-Default"));
+    }
 }

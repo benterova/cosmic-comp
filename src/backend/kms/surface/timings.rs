@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU64, sync::LazyLock, time::Duration};
 
 use smithay::{
     backend::drm::DrmNode,
@@ -8,6 +8,8 @@ use tracing::{debug, error};
 
 const BASE_SAFETY_MARGIN: Duration = Duration::from_millis(3);
 const SAMPLE_TIME_WINDOW: usize = 5;
+static DRAW_LATE: LazyLock<bool> =
+    LazyLock::new(|| crate::utils::env::bool_var("COSMIC_DRAW_LATE").unwrap_or(false));
 
 pub struct Timings {
     refresh_interval_ns: Option<NonZeroU64>,
@@ -373,6 +375,14 @@ impl Timings {
 
         let estimated_presentation_time = self.next_presentation_time(clock);
         if estimated_presentation_time.is_zero() {
+            return Duration::ZERO;
+        }
+
+        // Draw as soon as something has changed. The estimate below counts the CPU only, and on this
+        // tablet the graphics work of the client and of the compositor needs most of a frame, so
+        // waiting for the last moment made nearly every second frame late: 43 instead of 81 frames
+        // per second while scrolling at 90 Hz. `COSMIC_DRAW_LATE=1` brings the waiting back.
+        if !*DRAW_LATE {
             return Duration::ZERO;
         }
 

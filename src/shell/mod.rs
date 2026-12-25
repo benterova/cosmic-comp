@@ -33,7 +33,8 @@ use cosmic_config::ConfigSet;
 use cosmic_protocols::workspace::v2::server::zcosmic_workspace_handle_v2::TilingState;
 use cosmic_settings_config::shortcuts::action::{Direction, FocusDirection, ResizeDirection};
 use cosmic_settings_config::{shortcuts, window_rules::ApplicationException};
-use keyframe::{ease, functions::EaseInOutCubic};
+use crate::shell::motion::Settle;
+use keyframe::ease;
 use smallvec::{SmallVec, smallvec};
 use smithay::{
     backend::{
@@ -77,7 +78,10 @@ use smithay::{
 use tracing::error;
 
 use crate::{
-    backend::render::animations::spring::{Spring, SpringParams},
+    backend::render::{
+        animations::spring::{Spring, SpringParams},
+        loupe::LoupeView,
+    },
     config::Config,
     utils::{prelude::*, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
@@ -108,6 +112,7 @@ pub mod quick_switch;
 pub mod recents;
 mod seats;
 pub mod sight;
+pub mod splash;
 pub mod split_screen;
 pub mod tablet;
 mod workspace;
@@ -165,14 +170,14 @@ impl OverviewMode {
             OverviewMode::Started(_, start) => {
                 let percentage = Instant::now().duration_since(*start).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
-                Some(ease(EaseInOutCubic, 0.0, 1.0, percentage))
+                Some(ease(Settle, 0.0, 1.0, percentage))
             }
             OverviewMode::Active(_) => Some(1.0),
             OverviewMode::Ended(_, end) => {
                 let percentage = Instant::now().duration_since(*end).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 if percentage < 1.0 {
-                    Some(ease(EaseInOutCubic, 1.0, 0.0, percentage))
+                    Some(ease(Settle, 1.0, 0.0, percentage))
                 } else {
                     None
                 }
@@ -218,14 +223,14 @@ impl ResizeMode {
             ResizeMode::Started(_, start, _) => {
                 let percentage = Instant::now().duration_since(*start).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
-                Some(ease(EaseInOutCubic, 0.0, 1.0, percentage))
+                Some(ease(Settle, 0.0, 1.0, percentage))
             }
             ResizeMode::Active(_, _) => Some(1.0),
             ResizeMode::Ended(end, _) => {
                 let percentage = Instant::now().duration_since(*end).as_millis() as f32
                     / ANIMATION_DURATION.as_millis() as f32;
                 if percentage < 1.0 {
-                    Some(ease(EaseInOutCubic, 1.0, 0.0, percentage))
+                    Some(ease(Settle, 1.0, 0.0, percentage))
                 } else {
                     None
                 }
@@ -324,6 +329,8 @@ pub struct Shell {
     tiling_exceptions: TilingExceptions,
     pending_focus_overrides: Vec<PendingFocusOverride>,
     pub motion: Motion,
+    /// The magnifier for text, while it is shown
+    pub loupe: Option<LoupeView>,
     pub use_order: UseOrder<CosmicSurface>,
     home: home::Home,
     /// Two applications of which one went to fullscreen
@@ -1654,7 +1661,7 @@ impl Common {
             shell_ref.workspaces.recalculate();
         }
         tablet::set_motion(self.config.cosmic_conf.tablet_motion);
-        if !tablet::motion() {
+        if !tablet::effects() {
             shell_ref.motion.clear();
             shell_ref.workspaces.recalculate();
         }
@@ -1810,6 +1817,7 @@ impl Shell {
             tiling_exceptions,
             pending_focus_overrides: Vec::new(),
             motion: Motion::default(),
+            loupe: None,
             use_order: UseOrder::default(),
             home: home::Home::default(),
             split_before_fullscreen: None,
@@ -2506,6 +2514,7 @@ impl Shell {
                     .is_some_and(|state| state.lock().unwrap().is_magnifying())
             })
             || self.motion.is_animating()
+            || self.loupe.as_ref().is_some_and(LoupeView::is_animating)
     }
 
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
@@ -3124,7 +3133,7 @@ impl Shell {
             }
         };
         // Two applications side by side stay together, a third one gets its own place.
-        let workspace_handle = if opens_maximized && !should_be_fullscreen {
+        let workspace_handle = if tablet::is_app(&window) && !should_be_sticky {
             self.beside_split_screen(workspace_handle, &output, &mut workspace_state.update())
         } else {
             workspace_handle
@@ -3255,7 +3264,7 @@ impl Shell {
             self.minimize_request(&window, ModalBehavior::Ignore);
         }
 
-        if tablet::motion()
+        if tablet::effects()
             && !should_be_minimized
             // From the home screen it comes with the gesture's motion.
             && !self.at_home(&workspace_output)
@@ -3442,7 +3451,7 @@ impl Shell {
 
     /// Let a window that is about to be unmapped fade out.
     pub fn animate_close(&mut self, surface: &WlSurface) {
-        if !tablet::motion() {
+        if !tablet::effects() {
             return;
         }
         let Some(workspace) = self

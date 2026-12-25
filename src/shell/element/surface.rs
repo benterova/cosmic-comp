@@ -3,7 +3,7 @@ use crate::{
         element::AsGlowRenderer,
         wayland::{SurfaceRenderElement, push_render_elements_from_surface_tree},
     },
-    shell::focus::target::PointerFocusTarget,
+    shell::{focus::target::PointerFocusTarget, motion},
     wayland::handlers::{
         background_effect::ComputedBlurRegionCachedState, compositor::frame_time_filter_fn,
         corner_radius::surface_corners,
@@ -25,7 +25,7 @@ use smithay::{
         renderer::{
             ImportAll, Renderer, buffer_has_alpha,
             element::{Kind, RenderElementStates, surface::KindEvaluation},
-            utils::RendererSurfaceStateUserData,
+            utils::{RendererSurfaceStateUserData, with_renderer_surface_state},
         },
     },
     desktop::{
@@ -669,6 +669,41 @@ impl CosmicSurface {
         }
     }
 
+    /// Whether the content of the window has the size it was asked for last
+    pub fn has_drawn_its_size(&self) -> bool {
+        if !self.latest_size_committed() {
+            return false;
+        }
+        let WindowSurface::X11(surface) = self.0.underlying_surface() else {
+            return true;
+        };
+        // It does not say when it has drawn.
+        let size = surface.geometry().size;
+        (surface.wl_surface())
+            .and_then(|surface| with_renderer_surface_state(&surface, |state| state.surface_size()))
+            .flatten()
+            .is_some_and(|drawn| drawn.w + 1 >= size.w && drawn.h + 1 >= size.h)
+    }
+
+    /// Whether the last frame of the window is from before it got the size it has now. Some confirm
+    /// a size before they draw with it, so its geometry has to have it too.
+    pub fn owes_frame(&self) -> bool {
+        if !self.has_drawn_its_size() {
+            return true;
+        }
+        match self.0.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                with_toplevel_state(toplevel, false, |state| state.and_then(|state| state.size))
+                    .is_some_and(|size| {
+                        let drawn = SpaceElement::geometry(&self.0).size;
+                        // 0 leaves it to the window.
+                        (size.w > 0 && drawn.w != size.w) || (size.h > 0 && drawn.h != size.h)
+                    })
+            }
+            WindowSurface::X11(_) => false,
+        }
+    }
+
     pub fn force_configure(&self) -> Option<Serial> {
         match self.0.underlying_surface() {
             WindowSurface::Wayland(toplevel) => Some(toplevel.send_configure()),
@@ -905,11 +940,16 @@ impl CosmicSurface {
                         surface_corners(states, geometry.size.to_i32_round())
                     })
                     .unwrap_or([0; 4]);
+                    let place = (location + offset).to_f64().to_logical(scale);
+                    let (away, visible) = motion::popup_placement(popup.wl_surface(), place);
+                    let away = Point::<f64, Logical>::new(0.0, away);
+                    geometry.loc += away;
+                    let alpha = alpha * visible;
 
                     push_render_elements_from_surface_tree(
                         renderer,
                         popup.wl_surface(),
-                        location + offset,
+                        location + offset + away.to_physical_precise_round(scale),
                         geometry,
                         scale,
                         alpha,

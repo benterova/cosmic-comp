@@ -21,7 +21,7 @@ use smithay::{
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
             SurfaceAttributes, SurfaceData, TraversalAction, add_blocker, add_post_commit_hook,
-            add_pre_commit_hook, with_states, with_surface_tree_downward,
+            add_pre_commit_hook, get_role, with_states, with_surface_tree_downward,
         },
         dmabuf::get_dmabuf,
         drm_syncobj::DrmSyncobjCachedState,
@@ -29,7 +29,8 @@ use smithay::{
         shell::{
             wlr_layer::LayerSurfaceAttributes,
             xdg::{
-                ToplevelSurface, XdgPopupSurfaceRoleAttributes, XdgToplevelSurfaceRoleAttributes,
+                ToplevelSurface, XDG_POPUP_ROLE, XdgPopupSurfaceRoleAttributes,
+                XdgToplevelSurfaceRoleAttributes,
             },
         },
     },
@@ -179,6 +180,9 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         crate::shell::motion::keep_last_frame(surface);
+        if get_role(surface) == Some(XDG_POPUP_ROLE) {
+            self.common.shell.write().motion.popup_closed(surface);
+        }
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
@@ -282,6 +286,12 @@ impl CompositorHandler for State {
 
         let mut shell = self.common.shell.write();
         shell.motion.layer_committed(surface);
+        if get_role(surface) == Some(XDG_POPUP_ROLE)
+            && let Some(popup) = self.common.popups.find_popup(surface)
+        {
+            let output = shell.visible_output_for_surface(surface).cloned();
+            shell.motion.popup_committed(&popup, output.as_ref());
+        }
 
         // schedule a new render
         if let Some(output) = shell.visible_output_for_surface(surface) {
@@ -402,7 +412,8 @@ impl State {
             } else if pending.maximized || opens_maximized {
                 let active_output = shell.seats.last_active().active_output();
                 let zone = layer_map_for_output(&active_output).window_zone();
-                Some(zone.size)
+                let zone = tablet::maximized_geometry(&pending.surface, zone.as_local());
+                Some(zone.size.as_logical())
             } else {
                 None
             };

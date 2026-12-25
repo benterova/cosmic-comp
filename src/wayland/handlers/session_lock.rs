@@ -49,7 +49,11 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         let mut shell = self.common.shell.write();
-        shell.session_lock = None;
+        if let Some(lock) = shell.session_lock.take() {
+            for (output, surface) in &lock.surfaces {
+                shell.motion.unlocked(surface.wl_surface(), output);
+            }
+        }
         crate::shell::tablet::set_locked(false);
 
         let seats = shell.seats.iter().cloned().collect::<Vec<_>>();

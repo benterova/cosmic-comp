@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::wayland::handlers::selection::KeptCopy;
 use crate::{
     backend::{
         kms::{KmsGuard, KmsState},
@@ -11,7 +12,8 @@ use crate::{
     dbus::DBusState,
     input::{
         InputBackendId, PointerFocusState, client_touches::ClientTouches, edge_swipe::EdgeSwipe,
-        gestures::GestureState, recents::RecentsTouch,
+        gestures::GestureState, loupe::{LineWatch, Loupe}, multi_touch::MultiTouch,
+        recents::RecentsTouch,
     },
     shell::{CosmicSurface, SeatExt, Shell, grabs::SeatMoveGrabState, split_screen::DividerTouch},
     utils::prelude::OutputExt,
@@ -74,7 +76,7 @@ use smithay::{
             protocol::{wl_shm, wl_surface::WlSurface},
         },
     },
-    utils::{Clock, Monotonic, Point},
+    utils::{Clock, Logical, Monotonic, Point},
     wayland::{
         alpha_modifier::AlphaModifierState,
         background_effect::BackgroundEffectState,
@@ -258,6 +260,14 @@ pub struct Common {
     /// Fingers currently on touchscreens
     pub touch_points: u32,
     pub client_touches: ClientTouches,
+    pub multi_touch: MultiTouch,
+    /// The finger that rests on a text field or moves its cursor
+    pub loupe: Option<Loupe>,
+    pub loupe_lines: LineWatch,
+    /// When and where a text field was tapped last
+    pub loupe_tap: Option<(Instant, Point<f64, Logical>)>,
+    /// The copied text, kept for when the application it came from closes
+    pub kept_copy: KeptCopy,
     /// Moves the divider between two applications
     pub divider_touch: Option<DividerTouch>,
     /// Where the last finger went down
@@ -810,6 +820,11 @@ impl State {
                 recents_touch: None,
                 touch_points: 0,
                 client_touches: Default::default(),
+                multi_touch: Default::default(),
+                loupe: None,
+                loupe_lines: Default::default(),
+                loupe_tap: None,
+                kept_copy: Default::default(),
                 divider_touch: None,
                 touch_source: None,
                 ei_seats: std::collections::HashMap::new(),

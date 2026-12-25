@@ -39,6 +39,7 @@ impl SeatHandler for State {
         _focused: Option<&Self::KeyboardFocus>,
     ) {
         self.osk_focus_moved();
+        self.loupe_stop();
     }
 
     fn led_state_changed(&mut self, seat: &smithay::input::Seat<Self>, led_state: LedState) {

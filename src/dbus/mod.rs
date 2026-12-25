@@ -20,6 +20,7 @@ pub mod ei;
 pub mod logind;
 mod name_owners;
 mod power;
+mod tablet;
 
 #[derive(Clone, Debug)]
 pub struct DBusState(Rc<DBusStateInner>);
@@ -95,6 +96,9 @@ impl DBusState {
 
 async fn init_session(state: &DBusState) -> zbus::Result<()> {
     let conn = state.session_conn().await?;
+    if let Err(err) = tablet::serve(conn, &state.0.evlh).await {
+        tracing::warn!("The home screen cannot open the overview: {}", err);
+    }
     let name_owners = name_owners::NameOwners::new(conn, &state.0.executor).await?;
     let a11y_keyboard_monitor_state =
         A11yKeyboardMonitorState::new(conn, &name_owners, &state.0.executor).await?;

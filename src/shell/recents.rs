@@ -10,13 +10,17 @@
 use super::{
     CosmicSurface,
     element::gesture::{AppLabel, EmptyText, RowButton},
-    motion::{Glide, Page, Placement},
+    motion::{Glide, Look, Page, Placement},
+    split_screen::RESIZE_TIMEOUT,
 };
 use smithay::{
     output::Output,
     utils::{IsAlive, Logical, Point, Rectangle, Size},
 };
-use std::time::{Duration, Instant};
+use std::{
+    cmp::Ordering,
+    time::{Duration, Instant},
+};
 
 use crate::utils::prelude::*;
 
@@ -34,6 +38,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const GAP_DELAY: Duration = Duration::from_millis(90);
 /// The same when all of them go. Nobody sees then how the row gets shorter.
 const GAP_DELAY_ALL: Duration = Duration::from_millis(400);
+/// How many frames may be drawn for a window that nothing shows, only to get at its content
+const IMPORTS: u8 = 10;
 /// Pixels per second
 const CLOSE_SPEED: f64 = 500.0;
 /// Part of its height a card has to be moved up to close it
@@ -169,16 +175,70 @@ impl Row {
         self.center(middle, Duration::ZERO, now);
     }
 
+    /// The card with this index becomes two at the same place. The newer one of them, which gets the
+    /// index, has no space yet.
+    fn divide(&mut self, idx: usize) {
+        self.spaces.insert(idx, Value::Held(0.0));
+    }
+
+    /// One of two cards at the same place goes, the other one has the space.
+    fn leave_to(&mut self, leaves: usize, stays: usize) {
+        if leaves > stays {
+            self.spaces.swap(leaves, stays);
+        }
+    }
+
+    /// Both of the cards that [`divide`](Self::divide) has made out of one get a place. `middle` is
+    /// the one that is in the middle then.
+    fn move_apart(&mut self, newer: usize, middle: Option<usize>, now: Instant) {
+        self.spaces[newer].glide_to(1.0, 0.0, now);
+        if let Some(middle) = middle {
+            self.center(middle, Duration::ZERO, now);
+        }
+    }
+
     fn glides(&self, now: Instant) -> bool {
         self.position.glides(now) || self.spaces.iter().any(|space| space.glides(now))
     }
+}
+
+/// The second one of two applications that share the output, and one card
+#[derive(Debug)]
+struct Partner {
+    window: CosmicSurface,
+    label: Option<AppLabel>,
+    /// The two can be moved up one by one.
+    lift: Value,
+}
+
+/// What is shown of a page on the way from a half to all of it
+#[derive(Debug, Clone, Copy)]
+struct Grows {
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
+    /// How far its dialogs are beside their places, at first and at last
+    aside: [Point<f64, Logical>; 2],
+    glide: Glide,
 }
 
 #[derive(Debug)]
 pub struct Card {
     pub window: CosmicSurface,
     pub page: Page,
-    label: AppLabel,
+    /// `None` if another card has it now
+    label: Option<AppLabel>,
+    /// Alpha of the label
+    named: Glide,
+    /// Its window is the second one on the page.
+    partner: Option<Partner>,
+    /// What of the output the card stands for. The page may be smaller for a while.
+    frame: Rectangle<f64, Logical>,
+    /// Whether the page is out of date: its window has shared the output and has not drawn for all
+    /// of it yet.
+    waits: bool,
+    /// How often a frame is still drawn only to get at the new content of the window
+    imports: u8,
+    grows: Option<Grows>,
     /// How far it is below its place, so negative when a finger moves it up
     lift: Value,
     /// Set when the window was asked to close
@@ -190,24 +250,122 @@ pub struct Card {
     gone: bool,
     /// Whether it fades away in its place, because its window closed without a finger
     fades: bool,
+    /// The same for one of two that shared a card, whose place the other one keeps
+    fade: Option<Glide>,
     /// Not drawn, because another card shows its window now
     hidden: bool,
 }
 
 impl Card {
-    pub fn new(window: CosmicSurface, page: Page, label: AppLabel) -> Self {
+    /// `partner` is the window with the second picture on the page, if there is one.
+    pub fn new(
+        window: CosmicSurface,
+        page: Page,
+        label: AppLabel,
+        partner: Option<(CosmicSurface, AppLabel)>,
+    ) -> Self {
+        let partner = partner.filter(|_| page.pictures.len() > 1);
         Card {
             window,
+            label: Some(label),
+            named: steady(1.0),
+            partner: partner.map(|(window, label)| Partner {
+                window,
+                label: Some(label),
+                lift: Value::Held(0.0),
+            }),
+            frame: page.geometry,
             page,
-            label,
+            waits: false,
+            imports: 0,
+            grows: None,
             lift: Value::Held(0.0),
             closing: None,
             left_at: None,
             gone: false,
             fades: false,
+            fade: None,
             hidden: false,
         }
     }
+
+    /// Its page is replaced once the window has drawn for all of the output.
+    pub fn awaiting(mut self, waits: bool) -> Self {
+        self.waits = waits;
+        self.imports = IMPORTS;
+        self
+    }
+
+    fn windows(&self) -> impl DoubleEndedIterator<Item = &CosmicSurface> {
+        std::iter::once(&self.window).chain(self.partner.as_ref().map(|partner| &partner.window))
+    }
+
+    fn has(&self, window: &CosmicSurface) -> bool {
+        self.windows().any(|other| other == window)
+    }
+
+    /// That of the half with `window` if two share the card
+    fn lift_of(&mut self, window: &CosmicSurface) -> &mut Value {
+        match &mut self.partner {
+            Some(partner) if partner.window == *window => &mut partner.lift,
+            _ => &mut self.lift,
+        }
+    }
+
+    fn lifts(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.lift).chain(self.partner.as_ref().map(|partner| &partner.lift))
+    }
+
+    fn all_lifts(&mut self) -> impl Iterator<Item = &mut Value> {
+        std::iter::once(&mut self.lift)
+            .chain(self.partner.as_mut().map(|partner| &mut partner.lift))
+    }
+
+    /// How far all of it is below its place
+    fn lift(&self, now: Instant) -> f64 {
+        (self.lifts().map(|lift| lift.get(now))).fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// What of the page is shown if that is not all of it, and how far its dialogs are beside their
+    /// places
+    fn crop(&self, now: Instant) -> Option<(Rectangle<f64, Logical>, Point<f64, Logical>)> {
+        match &self.grows {
+            Some(grows) if self.waits || !grows.glide.done(now) => {
+                let progress = grows.glide.value(now);
+                let mix = |from: f64, to: f64| from + (to - from) * progress;
+                let point = |from: Point<f64, Logical>, to: Point<f64, Logical>| {
+                    Point::new(mix(from.x, to.x), mix(from.y, to.y))
+                };
+                let (from, to) = (grows.from, grows.to);
+                let size = Size::new(mix(from.size.w, to.size.w), mix(from.size.h, to.size.h));
+                let geometry = Rectangle::new(point(from.loc, to.loc), size);
+                Some((geometry, point(grows.aside[0], grows.aside[1])))
+            }
+            // It still is as it was beside the other one.
+            _ => (self.waits && self.partner.is_none())
+                .then_some((self.page.geometry, Point::default())),
+        }
+    }
+
+    fn look(&self, placement: Placement, now: Instant) -> Look {
+        let lift = self.lift(now);
+        let mut lifts = [0.0; 2];
+        for (own, value) in lifts.iter_mut().zip(self.lifts()) {
+            *own = (value.get(now) - lift) / placement.scale;
+        }
+        let crop = self.crop(now);
+        Look {
+            crop: crop.map(|(geometry, _)| geometry),
+            aside: crop.map_or(Point::default(), |(_, aside)| aside),
+            lifts,
+            ..Look::card(placement)
+        }
+    }
+}
+
+/// A value that does not change
+fn steady(value: f64) -> Glide {
+    Glide::new(value, value, 0.0, Instant::now())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,6 +382,7 @@ enum Phase {
 pub struct Buttons {
     pub clear_all: RowButton,
     pub split_screen: RowButton,
+    pub separate: RowButton,
     pub choose_second: RowButton,
 }
 
@@ -242,6 +401,7 @@ pub enum Hit {
     Card(usize),
     ClearAll,
     SplitScreen,
+    Separate,
     /// Tells to choose the second application
     Choosing,
     /// The gesture bar
@@ -430,7 +590,10 @@ impl Recents {
         let card = &self.cards[idx];
         let side = card.left_at.unwrap_or_else(|| self.side(idx, now));
         let mut placement = beside(base, side, self.size().w as f64);
-        placement.offset.y += card.lift.get(now);
+        placement.offset.y += card.lift(now);
+        if let Some(fade) = card.fade {
+            placement.alpha *= fade.value(now).clamp(0.0, 1.0) as f32;
+        }
         if card.fades {
             let openness = self.row.spaces[idx].get(now).clamp(0.0, 1.0);
             placement.scale *= 0.8 + 0.2 * openness;
@@ -462,19 +625,21 @@ impl Recents {
     /// The cards on screen, where to draw them, and what is above them
     fn visible(&self, now: Instant) -> impl Iterator<Item = (&Card, Placement)> + '_ {
         let base = self.base(now);
-        self.cards
-            .iter()
-            .enumerate()
+        let mut visible = (self.cards.iter().enumerate())
             .filter(|(_, card)| !card.hidden)
-            .filter_map(move |(idx, card)| {
+            .filter_map(|(idx, card)| {
                 let placement = self.placement(idx, &base, now);
                 self.is_visible(&placement).then_some((card, placement))
             })
+            .collect::<Vec<_>>();
+        // One of two goes away above the other one.
+        visible.sort_by_key(|(card, _)| card.closing.is_none());
+        visible.into_iter()
     }
 
-    pub fn pages(&self, now: Instant) -> impl Iterator<Item = (&Page, Placement)> + '_ {
+    pub fn pages(&self, now: Instant) -> impl Iterator<Item = (&Page, Look)> + '_ {
         self.visible(now)
-            .map(|(card, placement)| (&card.page, placement))
+            .map(move |(card, placement)| (&card.page, card.look(placement, now)))
     }
 
     /// The name of every card with its center and its alpha
@@ -483,19 +648,21 @@ impl Recents {
         now: Instant,
     ) -> impl Iterator<Item = (&AppLabel, Point<f64, Logical>, f32)> + '_ {
         let openness = self.openness(now);
-        self.visible(now).map(move |(card, placement)| {
-            let top = window_on_screen(&card.page, &placement).loc.y;
-            let height = card.label.size().h as f64;
+        self.visible(now).filter_map(move |(card, placement)| {
+            let label = card.label.as_ref()?;
+            let top = on_screen(card.frame, &placement).loc.y;
+            let height = label.size().h as f64;
             let center = Point::new(
                 placement.center.x + placement.offset.x,
                 top - LABEL_SPACE - height / 2.0,
             );
             let lifted = (1.0 + card.lift.get(now) / 200.0).clamp(0.0, 1.0);
-            (
-                &card.label,
+            let named = card.named.value(now).clamp(0.0, 1.0);
+            Some((
+                label,
                 center,
-                (openness * lifted) as f32 * placement.alpha,
-            )
+                (openness * lifted * named) as f32 * placement.alpha,
+            ))
         })
     }
 
@@ -514,14 +681,12 @@ impl Recents {
         let shown = match count {
             0 => vec![],
             _ if self.choosing.is_some() => vec![(Hit::Choosing, &buttons.choose_second)],
-            1 => vec![(Hit::ClearAll, &buttons.clear_all)],
             // Two that share the screen already
-            _ if self
-                .middle()
-                .is_some_and(|card| card.page.pictures.len() > 1) =>
-            {
-                vec![(Hit::ClearAll, &buttons.clear_all)]
-            }
+            _ if self.middle().is_some_and(|card| card.partner.is_some()) => vec![
+                (Hit::Separate, &buttons.separate),
+                (Hit::ClearAll, &buttons.clear_all),
+            ],
+            1 => vec![(Hit::ClearAll, &buttons.clear_all)],
             _ => vec![
                 (Hit::SplitScreen, &buttons.split_screen),
                 (Hit::ClearAll, &buttons.clear_all),
@@ -544,6 +709,10 @@ impl Recents {
 
     fn middle(&self) -> Option<&Card> {
         self.cards.get(self.row.middle()?)
+    }
+
+    pub fn middle_window(&self) -> Option<&CosmicSurface> {
+        Some(&self.middle()?.window)
     }
 
     /// The card in the middle gets another application beside it, which has to be chosen.
@@ -600,13 +769,19 @@ impl Recents {
             Phase::Open => {
                 !(arrival.x.done(now) && arrival.y.done(now) && arrival.progress.done(now))
             }
-            Phase::Opening(glide, _) | Phase::Leaving(glide) => !glide.done(now),
+            Phase::Opening(..) | Phase::Leaving(_) => !self.is_over(now),
+        };
+        let glides = |card: &Card| {
+            card.lifts().any(|lift| lift.glides(now))
+                || !card.named.done(now)
+                || card.fade.is_some_and(|glide| !glide.done(now))
+                || card.grows.is_some_and(|grows| !grows.glide.done(now))
         };
         phase
             || !self.openness.done(now)
             || self.row.glides(now)
             || self.raise.glides(now)
-            || (self.cards.iter()).any(|card| card.lift.glides(now))
+            || self.cards.iter().any(glides)
     }
 
     /// Whether it glides or a finger holds it.
@@ -615,12 +790,25 @@ impl Recents {
         self.glides(now)
             || matches!(self.row.position, Value::Held(_))
             || held(&self.raise)
-            || self.cards.iter().any(|card| held(&card.lift))
+            || (self.cards.iter()).any(|card| card.lifts().any(held))
     }
 
     /// Whether it has opened a window or gone away and is not needed any more.
     pub fn is_over(&self, now: Instant) -> bool {
-        matches!(self.phase, Phase::Opening(glide, _) | Phase::Leaving(glide) if glide.done(now))
+        match self.phase {
+            Phase::Open => false,
+            Phase::Leaving(glide) => glide.done(now),
+            Phase::Opening(glide, idx) => {
+                // It has just been one of two, and gets a moment to draw for the whole screen.
+                let grows = self.cards.get(idx).is_some_and(|card| {
+                    card.grows.is_some_and(|grows| !grows.glide.done(now))
+                        || card.waits
+                            && card.partner.is_none()
+                            && now.saturating_duration_since(*glide.start()) < RESIZE_TIMEOUT
+                });
+                glide.done(now) && !grows
+            }
+        }
     }
 
     pub fn hit(&self, point: Point<f64, Logical>, now: Instant) -> Hit {
@@ -633,7 +821,7 @@ impl Recents {
         }
         let base = self.base(now);
         let is_at = |idx: &usize, placement: Placement| {
-            window_on_screen(&self.cards[*idx].page, &placement).contains(point)
+            on_screen(self.cards[*idx].frame, &placement).contains(point)
         };
         // The next card may still be on its way into the gap when a finger closes one after another.
         let closes_gap = self.row.spaces.iter().any(|space| space.glides(now));
@@ -648,17 +836,83 @@ impl Recents {
 
     /// The index of the card of `window`, unless it goes away
     pub fn index_of(&self, window: &CosmicSurface) -> Option<usize> {
-        (self.row.staying()).find(|idx| self.cards[*idx].window == *window)
+        (self.row.staying()).find(|idx| self.cards[*idx].has(window))
     }
 
-    pub fn window(&self, idx: usize) -> Option<&CosmicSurface> {
-        self.cards.get(idx).map(|card| &card.window)
+    /// The window of a card, or that of the half at `point` if two share it
+    pub fn window_at(
+        &self,
+        idx: usize,
+        point: Point<f64, Logical>,
+        now: Instant,
+    ) -> Option<&CosmicSurface> {
+        let card = self.cards.get(idx)?;
+        let (Some(partner), [first, second]) = (&card.partner, card.page.pictures.as_slice())
+        else {
+            return Some(&card.window);
+        };
+        let placement = self.placement(idx, &self.base(now), now);
+        let distance = |geometry| {
+            let nearest = point.constrain(on_screen(geometry, &placement));
+            (point.x - nearest.x).hypot(point.y - nearest.y)
+        };
+        match distance(second.geometry) < distance(first.geometry) {
+            true => Some(&partner.window),
+            false => Some(&card.window),
+        }
     }
 
     pub fn windows(&self) -> impl DoubleEndedIterator<Item = &CosmicSurface> {
         (self.cards.iter())
             .filter(|card| !card.gone)
+            .flat_map(Card::windows)
+    }
+
+    /// The windows whose page is out of date, and will not be before they draw
+    pub fn waiting(&self) -> impl Iterator<Item = &CosmicSurface> {
+        (self.cards.iter())
+            .filter(|card| card.waits && !card.gone)
             .map(|card| &card.window)
+    }
+
+    /// The new page of a window that was [`waiting`](Self::waiting). Returns `false` if it does not
+    /// fit the card.
+    pub fn set_page(&mut self, window: &CosmicSurface, page: Page, now: Instant) -> bool {
+        let is_waiting = |card: &&mut Card| card.waits && !card.gone && card.window == *window;
+        let Some(card) = self.cards.iter_mut().find(is_waiting) else {
+            return false;
+        };
+        // While the other one of two goes away, this one still has its half only.
+        if page.pictures.len() != card.page.pictures.len() {
+            return false;
+        }
+        if page.geometry != card.page.geometry {
+            let (from, aside) = (card.crop(now)).unwrap_or((card.page.geometry, Point::default()));
+            card.grows = Some(Grows {
+                from,
+                to: page.geometry,
+                aside: [aside, Point::default()],
+                glide: Glide::new(0.0, 1.0, 0.0, now),
+            });
+        } else {
+            card.grows = None;
+        }
+        card.frame = page.geometry;
+        card.page = page;
+        card.waits = false;
+        true
+    }
+
+    /// Whether to draw a frame only because `window` has new content, which nothing shows yet. That
+    /// does not go on forever.
+    pub fn may_import(&mut self, window: &CosmicSurface) -> bool {
+        (self.cards.iter_mut())
+            .find(|card| card.waits && card.window == *window)
+            .is_some_and(|card| {
+                let may = card.imports > 0;
+                card.imports = card.imports.saturating_sub(1);
+                may
+            })
     }
 
     pub fn origin(&self) -> Option<&CosmicSurface> {
@@ -709,30 +963,162 @@ impl Recents {
         }
     }
 
-    /// A finger moves a card up or down.
-    pub fn lift(&mut self, idx: usize, distance: f64) {
-        if let Some(card) = self.cards.get_mut(idx) {
+    /// A finger moves the card of `window` up or down, or its half of one.
+    pub fn lift(&mut self, window: &CosmicSurface, distance: f64) {
+        if let Some(idx) = self.index_of(window) {
             // There is nothing below.
-            card.lift = Value::Held(distance.min(12.0 * (1.0 - (-distance / 60.0).exp())));
+            *self.cards[idx].lift_of(window) =
+                Value::Held(distance.min(12.0 * (1.0 - (-distance / 60.0).exp())));
         }
     }
 
-    /// Let go of a card. Returns whether its window has to close. `velocity` is upwards, in pixels
-    /// per second.
-    pub fn drop(&mut self, idx: usize, velocity: f64, now: Instant) -> bool {
-        let height = self.size().h as f64 * rest(self.size()).scale;
-        let Some(card) = self.cards.get_mut(idx) else {
+    /// Let go of the card of `window`, or of its half of one. Returns whether it has to close.
+    /// `velocity` is upwards, in pixels per second.
+    pub fn drop(&mut self, window: &CosmicSurface, velocity: f64, now: Instant) -> bool {
+        let Some(idx) = self.index_of(window) else {
             return false;
         };
-        let lift = card.lift.get(now);
-        let closes = velocity > CLOSE_SPEED && lift < 0.0
-            || lift < -CLOSE_DISTANCE * height && velocity > -CLOSE_SPEED;
-        if closes {
+        let height = self.size().h as f64 * rest(self.size()).scale;
+        let card = &mut self.cards[idx];
+        // One of two that are above each other is less high.
+        let half = (card.window != *window) as usize;
+        let part = match (&card.partner, card.page.pictures.get(half)) {
+            (Some(_), Some(picture)) => picture.geometry.size.h / card.frame.size.h,
+            _ => 1.0,
+        };
+        let height = height * part;
+        let way = card.lift_of(window).get(now);
+        let closes = velocity > CLOSE_SPEED && way < 0.0
+            || way < -CLOSE_DISTANCE * height && velocity > -CLOSE_SPEED;
+        if !closes {
+            card.lift_of(window).glide_to(0.0, -velocity, now);
+        } else if let Some(idx) = self.take_out(window, now) {
             self.close(idx, velocity, now);
-        } else {
-            card.lift.glide_to(0.0, -velocity, now);
         }
         closes
+    }
+
+    /// Make two cards out of one that stands for two windows. They are at the same place and look
+    /// the same. Returns their indices, that of the main window first.
+    fn divide(&mut self, idx: usize) -> Option<[usize; 2]> {
+        let card = self.cards.get_mut(idx)?;
+        let partner = card.partner.take()?;
+        let page = card.page.take_second()?;
+        // As they are on the page. The upper one counts as the left one, which is older.
+        let place = |page: &Page| (page.geometry.loc.x, page.geometry.loc.y);
+        let is_older = place(&page) < place(&card.page);
+        card.waits = true;
+        card.imports = IMPORTS;
+        let second = Card {
+            window: partner.window,
+            page,
+            label: partner.label,
+            named: steady(0.0),
+            partner: None,
+            frame: card.frame,
+            waits: true,
+            imports: IMPORTS,
+            grows: None,
+            lift: partner.lift,
+            closing: card.closing,
+            left_at: card.left_at,
+            gone: false,
+            fades: false,
+            fade: None,
+            hidden: card.hidden,
+        };
+        let at = idx + is_older as usize;
+        self.cards.insert(at, second);
+        self.row.divide(idx);
+        Some([2 * idx + 1 - at, at])
+    }
+
+    /// Give `window` a card of its own that is about to go away. If it shares one, the other window
+    /// keeps the place.
+    fn take_out(&mut self, window: &CosmicSurface, now: Instant) -> Option<usize> {
+        let idx = (self.cards.iter()).position(|card| !card.gone && card.has(window))?;
+        let Some([main, partner]) = self.divide(idx) else {
+            return Some(idx);
+        };
+        let (leaves, stays) = match self.cards[main].window == *window {
+            true => (main, partner),
+            false => (partner, main),
+        };
+        let side = self.side(leaves, now);
+        self.cards[leaves].left_at.get_or_insert(side);
+        if leaves == main {
+            // There was one label for both.
+            self.cards[main].named = steady(0.0);
+            self.cards[partner].named = Glide::new(0.0, 1.0, 0.0, now);
+        }
+        self.row.leave_to(leaves, stays);
+        Some(leaves)
+    }
+
+    /// The windows on the card of `window` do not share the output any more, and each gets a card.
+    pub fn separate(&mut self, window: &CosmicSurface, now: Instant) {
+        let Some(idx) = (self.cards.iter()).position(|card| !card.gone && card.has(window)) else {
+            return;
+        };
+        let middle = self.row.middle();
+        let Some([main, partner]) = self.divide(idx) else {
+            return;
+        };
+        self.cards[partner].named = Glide::new(0.0, 1.0, 0.0, now);
+        if self.cards[main].closing.is_some() {
+            return;
+        }
+        let middle = middle.map(|middle| match middle.cmp(&idx) {
+            Ordering::Less => middle,
+            Ordering::Equal => main,
+            Ordering::Greater => middle + 1,
+        });
+        // Until they draw for the whole screen each has only a half to show. It goes to the side that
+        // is seen, otherwise it would look as if one of them was closed.
+        for idx in [main, partner] {
+            let card = &mut self.cards[idx];
+            let (from, frame) = (card.page.geometry, card.frame);
+            let free = frame.size.w - from.size.w;
+            let aside = match middle.map_or(Ordering::Equal, |middle| idx.cmp(&middle)) {
+                Ordering::Less => 0.0,
+                Ordering::Equal => free / 2.0,
+                Ordering::Greater => free,
+            };
+            let to = Rectangle::new(frame.loc + Point::new(aside, 0.0), from.size);
+            card.grows = Some(Grows {
+                from,
+                to,
+                aside: [Point::default(), to.loc - from.loc],
+                glide: Glide::new(0.0, 1.0, 0.0, now),
+            });
+        }
+        self.row.move_apart(idx, middle, now);
+    }
+
+    /// One of two that shared the output was asked to close and did not. It returns to its half.
+    fn join(&mut self, window: &CosmicSurface, partner: &CosmicSurface, now: Instant) {
+        let find = |cards: &[Card], window: &CosmicSurface| {
+            cards.iter().position(|card| card.window == *window)
+        };
+        let Some(idx) = find(&self.cards, partner) else {
+            return;
+        };
+        let mut second = self.cards.remove(idx);
+        self.row.spaces.remove(idx);
+        let Some(idx) = find(&self.cards, window) else {
+            return;
+        };
+        let card = &mut self.cards[idx];
+        second.lift.glide_to(0.0, 0.0, now);
+        card.page.join(second.page, card.frame);
+        card.partner = Some(Partner {
+            window: second.window,
+            label: second.label,
+            lift: second.lift,
+        });
+        // It may show a dialog by now.
+        card.waits = true;
+        card.grows = None;
     }
 
     /// Send a card away, whose window was asked to close.
@@ -740,7 +1126,9 @@ impl Recents {
         let size = self.size();
         if let Some(card) = self.cards.get_mut(idx) {
             let velocity = velocity.clamp(0.0, 6000.0);
-            card.lift.glide_to(-(size.h as f64), -velocity, now);
+            for lift in card.all_lifts() {
+                lift.glide_to(-(size.h as f64), -velocity, now);
+            }
             card.closing = Some(now);
             self.touched = now;
             self.give_up(idx, GAP_DELAY, now);
@@ -755,9 +1143,9 @@ impl Recents {
         }
     }
 
-    pub fn lower_card(&mut self, idx: usize, now: Instant) {
-        if let Some(card) = self.cards.get_mut(idx) {
-            card.lift.glide_to(0.0, 0.0, now);
+    pub fn lower_card(&mut self, window: &CosmicSurface, now: Instant) {
+        if let Some(idx) = self.index_of(window) {
+            self.cards[idx].lift_of(window).glide_to(0.0, 0.0, now);
         }
     }
 
@@ -771,9 +1159,41 @@ impl Recents {
     }
 
     /// Remove the cards of the windows that are gone, and bring those back that do not close.
-    pub fn update(&mut self, has_window: impl Fn(&CosmicSurface) -> bool, now: Instant) -> bool {
+    /// `partner_of` is the window that shares the output with another one.
+    pub fn update(
+        &mut self,
+        has_window: impl Fn(&CosmicSurface) -> bool,
+        partner_of: impl Fn(&CosmicSurface) -> Option<CosmicSurface>,
+        now: Instant,
+    ) -> bool {
         let mut changed = false;
         let mut centered = false;
+        let pairs = (self.cards.iter())
+            .filter(|card| !card.gone)
+            .filter_map(|card| Some([card.window.clone(), card.partner.as_ref()?.window.clone()]))
+            .collect::<Vec<_>>();
+        for [first, second] in pairs {
+            let is_here = |window: &CosmicSurface| window.alive() && has_window(window);
+            let gone = match (is_here(&first), is_here(&second)) {
+                (true, true) if partner_of(&first).as_ref() != Some(&second) => {
+                    self.separate(&first, now);
+                    changed = true;
+                    continue;
+                }
+                (true, false) => second,
+                (false, true) => first,
+                _ => continue,
+            };
+            if let Some(idx) = self.take_out(&gone, now) {
+                let card = &mut self.cards[idx];
+                card.gone = true;
+                if card.closing.is_none() {
+                    card.fade = Some(Glide::new(1.0, 0.0, 0.0, now));
+                }
+                changed = true;
+            }
+        }
+        let mut returning = Vec::new();
         for idx in 0..self.cards.len() {
             let card = &mut self.cards[idx];
             if card.gone {
@@ -790,14 +1210,37 @@ impl Recents {
             } else if let Some(at) = card.closing
                 && now.duration_since(at) > CLOSE_TIMEOUT
             {
+                let partner = partner_of(&card.window).filter(|partner| {
+                    let stays = |card: &Card| !card.gone && card.closing.is_none();
+                    (self.cards.iter()).any(|card| card.window == *partner && stays(card))
+                });
+                if let Some(partner) = partner {
+                    let to_middle = at >= self.touched && !centered;
+                    centered |= to_middle;
+                    returning.push((partner, self.cards[idx].window.clone(), to_middle));
+                    changed = true;
+                    continue;
+                }
+                let card = &mut self.cards[idx];
                 card.closing = None;
                 card.left_at = None;
-                card.lift.glide_to(0.0, 0.0, now);
+                for lift in card.all_lifts() {
+                    lift.glide_to(0.0, 0.0, now);
+                }
+                if card.named.target() < 1.0 {
+                    card.named = Glide::new(0.0, 1.0, 0.0, now);
+                }
                 // Show what did not close, unless the user has gone on since.
                 let to_middle = at >= self.touched && !centered;
                 centered |= to_middle;
                 self.row.take_back(idx, to_middle, now);
                 changed = true;
+            }
+        }
+        for (stays, returns, to_middle) in returning {
+            self.join(&stays, &returns, now);
+            if let Some(idx) = self.index_of(&stays).filter(|_| to_middle) {
+                self.row.center(idx, Duration::ZERO, now);
             }
         }
         let size = self.size();
@@ -808,7 +1251,8 @@ impl Recents {
         for idx in (0..self.cards.len()).rev() {
             let card = &self.cards[idx];
             let settled = !self.row.spaces[idx].glides(now);
-            let flies = !card.fades && card.lift.glides(now) && card.lift.get(now) > outside;
+            let flies = !card.fades && card.lift.glides(now) && card.lift.get(now) > outside
+                || card.fade.is_some_and(|glide| !glide.done(now));
             if card.gone && !flies && (settled || is_last && !card.fades) {
                 self.cards.remove(idx);
                 self.row.spaces.remove(idx);
@@ -825,26 +1269,41 @@ impl Recents {
 
     /// The first window now shares the output with the second one, and its card shows both.
     pub fn pair(&mut self, [first, second]: [&CosmicSurface; 2], page: Page, now: Instant) {
-        if let Some(idx) = self.cards.iter().position(|card| card.window == *second) {
+        // Both may have shared the output with others until now.
+        self.separate(first, now);
+        let mut label = None;
+        if let Some(idx) = self.take_out(second, now) {
             let card = &mut self.cards[idx];
             card.gone = true;
             card.hidden = true;
+            label = card.label.take();
             self.give_up(idx, Duration::ZERO, now);
         }
-        if let Some(card) = self.cards.iter_mut().find(|card| card.window == *first) {
+        let is_first = |card: &&mut Card| !card.gone && card.window == *first;
+        if let Some(card) = self.cards.iter_mut().find(is_first) {
+            card.partner = (page.pictures.len() > 1).then(|| Partner {
+                window: second.clone(),
+                label,
+                lift: Value::Held(0.0),
+            });
+            card.frame = page.geometry;
             card.page = page;
+            card.waits = false;
+            card.grows = None;
         }
     }
 
     /// Let the card of `window` grow to the whole screen. Returns `false` if it has none.
     pub fn open(&mut self, window: &CosmicSurface, now: Instant) -> bool {
-        let has_card = |card: &Card| card.window == *window && !card.gone;
+        let has_card = |card: &Card| card.has(window) && !card.gone;
         let Some(idx) = self.cards.iter().position(has_card) else {
             return false;
         };
         let base = self.base(now);
         self.from = self.placement(idx, &base, now);
-        self.cards[idx].lift = Value::Held(0.0);
+        for lift in self.cards[idx].all_lifts() {
+            *lift = Value::Held(0.0);
+        }
         self.cards[idx].left_at = None;
         self.phase = Phase::Opening(Glide::new(0.0, 1.0, 0.0, now), idx);
         self.close_chrome(now);
@@ -871,11 +1330,10 @@ impl Recents {
     }
 }
 
-/// Where the window of `page` is on the output when it is drawn with `placement`
-fn window_on_screen(page: &Page, placement: &Placement) -> Rectangle<f64, Logical> {
+/// Where something with this `geometry` is on the output when it is drawn with `placement`
+fn on_screen(geometry: Rectangle<f64, Logical>, placement: &Placement) -> Rectangle<f64, Logical> {
     let moved =
         |at: f64, center: f64, offset: f64| center + (at - center) * placement.scale + offset;
-    let geometry = page.geometry;
     Rectangle::new(
         Point::new(
             moved(geometry.loc.x, placement.center.x, placement.offset.x),
@@ -1024,6 +1482,43 @@ mod tests {
             row.take_back(closed, false, later);
             assert_eq!(row.middle(), Some(next));
             assert_eq!(sides(&row, later + SETTLED)[next], 0.0);
+        }
+    }
+
+    #[test]
+    fn two_that_shared_a_card_move_apart() {
+        let now = Instant::now();
+        for (middle, stays) in [(1, 1), (1, 2), (0, 0), (2, 3)] {
+            let mut row = row(3, middle as f64, now);
+            let before = sides(&row, now);
+            row.divide(1);
+            let [newest, a, b, oldest] = sides(&row, now)[..] else {
+                panic!("four cards");
+            };
+            assert_eq!([newest, a, oldest], before[..]);
+            assert_eq!(a, b);
+            row.move_apart(1, Some(stays), now);
+            for ms in (0..600).step_by(16) {
+                let sides = sides(&row, now + Duration::from_millis(ms));
+                assert!(sides[stays].abs() < 1e-3, "{sides:?}");
+            }
+            let sides = sides(&row, now + SETTLED);
+            assert!(sides.windows(2).all(|pair| pair[0] - pair[1] == 1.0));
+        }
+    }
+
+    #[test]
+    fn one_of_two_leaves_the_place_to_the_other_one() {
+        let now = Instant::now();
+        for (leaves, stays) in [(1, 2), (2, 1)] {
+            let mut row = row(3, 1.0, now);
+            row.divide(1);
+            row.leave_to(leaves, stays);
+            assert!(row.stays(stays) && !row.stays(leaves));
+            assert_eq!(row.middle(), Some(stays));
+            let sides = sides(&row, now);
+            assert_eq!([sides[0], sides[stays], sides[3]], [1.0, 0.0, -1.0]);
+            assert_eq!(row.last(), 2.0);
         }
     }
 

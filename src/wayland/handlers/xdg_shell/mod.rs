@@ -89,6 +89,11 @@ impl XdgShellHandler for State {
         }
     }
 
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        let mut shell = self.common.shell.write();
+        shell.motion.popup_closed(surface.wl_surface());
+    }
+
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let seat = Seat::from_resource(&seat).unwrap();
         let kind = PopupKind::Xdg(surface);

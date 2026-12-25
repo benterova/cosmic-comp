@@ -8,9 +8,10 @@ use std::{
 
 use cosmic_comp_config::AppearanceConfig;
 use cosmic_settings_config::shortcuts::action::ResizeDirection;
+use crate::shell::motion::Settle;
 use keyframe::{
     ease,
-    functions::{EaseInOutCubic, EaseOutCubic},
+    functions::EaseOutCubic,
 };
 use smallvec::SmallVec;
 use smithay::{
@@ -197,7 +198,7 @@ impl Animation {
             now.duration_since(start).min(duration).as_secs_f64() / duration.as_secs_f64();
 
         ease(
-            EaseInOutCubic,
+            Settle,
             EaseRectangle(previous_rect),
             EaseRectangle(target_rect),
             progress,
@@ -399,7 +400,8 @@ impl FloatingLayout {
     ) {
         let output = self.space.outputs().next().unwrap().clone();
         let layers = layer_map_for_output(&output);
-        let geometry = layers.window_zone().as_local();
+        let geometry = 
+            tablet::maximized_geometry(&mapped.active_window(), layers.window_zone().as_local());
 
         mapped.set_bounds(geometry.size.as_logical());
         mapped.set_tiled(true);
@@ -717,6 +719,7 @@ impl FloatingLayout {
         let window_size = mapped.geometry().size;
 
         if mapped.is_maximized(false) {
+            let geometry = tablet::maximized_geometry(&mapped.active_window(), geometry);
             mapped.set_geometry(geometry.to_global(&output));
             mapped.configure();
         } else {
@@ -757,7 +760,10 @@ impl FloatingLayout {
                     previous_geometry: if window.is_maximized(false) {
                         let output = self.space.outputs().next().unwrap();
                         let layers = layer_map_for_output(output);
-                        layers.window_zone().as_local()
+                        tablet::maximized_geometry(
+                            &window.active_window(),
+                            layers.window_zone().as_local(),
+                        )
                     } else {
                         mapped_geometry
                     },
@@ -1455,7 +1461,7 @@ impl FloatingLayout {
             }
 
             let window_geometry = if mapped.is_maximized(true) {
-                geometry
+                tablet::maximized_geometry(&mapped.active_window(), geometry)
             } else {
                 prev.map(|mut rect| {
                     if let Some(old_size) = old_output_size {

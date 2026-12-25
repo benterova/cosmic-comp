@@ -1,3 +1,4 @@
+use crate::wayland::handlers::selection::{SelectionOwner, write_copy};
 use std::{
     ffi::OsString,
     io::Write,
@@ -1288,6 +1289,11 @@ impl XwmHandler for State {
         let seat = self.common.shell.read().seats.last_active().clone();
         match selection {
             SelectionTarget::Clipboard => {
+                let owner = current_data_device_selection_userdata(&seat).as_deref().cloned();
+                if let Some(SelectionOwner::Kept(text)) = owner {
+                    write_copy(text, fd);
+                    return;
+                }
                 if let Err(err) = request_data_device_client_selection(&seat, mime_type, fd) {
                     error!(
                         ?err,
@@ -1316,10 +1322,23 @@ impl XwmHandler for State {
         let seat = self.common.shell.read().seats.last_active().clone();
         match selection {
             SelectionTarget::Clipboard => {
-                set_data_device_selection(&self.common.display_handle, &seat, mime_types, xwm)
+                {
+                self.common.forget_copy();
+                set_data_device_selection(
+                    &self.common.display_handle,
+                    &seat,
+                    mime_types,
+                    SelectionOwner::X11(xwm),
+                )
+            }
             }
             SelectionTarget::Primary => {
-                set_primary_selection(&self.common.display_handle, &seat, mime_types, xwm)
+                set_primary_selection(
+                &self.common.display_handle,
+                &seat,
+                mime_types,
+                SelectionOwner::X11(xwm),
+            )
             }
         }
     }
@@ -1329,12 +1348,14 @@ impl XwmHandler for State {
         for seat in shell.seats.iter() {
             match selection {
                 SelectionTarget::Clipboard => {
-                    if current_data_device_selection_userdata(seat).as_deref() == Some(&xwm) {
+                    if current_data_device_selection_userdata(seat).as_deref()
+                        == Some(&SelectionOwner::X11(xwm)) {
                         clear_data_device_selection(&self.common.display_handle, seat)
                     }
                 }
                 SelectionTarget::Primary => {
-                    if current_primary_selection_userdata(seat).as_deref() == Some(&xwm) {
+                    if current_primary_selection_userdata(seat).as_deref()
+                        == Some(&SelectionOwner::X11(xwm)) {
                         clear_primary_selection(&self.common.display_handle, seat)
                     }
                 }

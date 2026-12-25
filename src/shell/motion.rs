@@ -16,6 +16,7 @@ use crate::{
         element::gesture::{BackArrow, EmptyText},
         home,
         recents::{self, Buttons, GAP, Recents, beside},
+        splash::Splash,
         split_screen::{self, DividerMotion},
         tablet,
     },
@@ -30,7 +31,7 @@ use smithay::{
         multigpu::MultiTexture,
         utils::{RendererSurfaceStateUserData, SurfaceView, with_renderer_surface_state},
     },
-    desktop::{LayerSurface, layer_map_for_output},
+    desktop::{LayerSurface, PopupKind, layer_map_for_output},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
@@ -41,7 +42,7 @@ use smithay::{
         },
         shell::{
             wlr_layer::{LAYER_SURFACE_ROLE, Layer},
-            xdg::XDG_TOPLEVEL_ROLE,
+            xdg::{XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE},
         },
     },
 };
@@ -136,7 +137,34 @@ pub enum Style {
     Grow,
     /// Fade while shrinking into place, as if the window on screen turned into it
     Shrink,
+    /// The same as `Grow`, but less, for what appears above everything else
+    Pop,
+    /// Fade while coming down a little
+    Banner,
+    /// Fade while coming up a little. The dock of the desktop mode.
+    Rise,
+    /// A menu. It comes a little way out of what it belongs to, from above or from below.
+    Menu { below: bool },
+    /// The lock screen opens towards the user.
+    Unlock,
 }
+
+/// The curve of [`Glide`] for motion with a fixed duration: it starts at once and settles, like
+/// everything that follows a finger.
+pub struct Settle;
+
+impl keyframe::EasingFunction for Settle {
+    fn y(&self, x: f64) -> f64 {
+        const RATE: f64 = 7.0;
+        let settled = |t: f64| 1.0 - (1.0 + t) * (-t).exp();
+        settled(RATE * x) / settled(RATE)
+    }
+}
+
+/// How far a banner and the dock move
+const SHORT_WAY: f64 = 28.0;
+/// How far a menu moves
+const MENU_WAY: f64 = 10.0;
 
 /// The shell surfaces that move, by layer shell namespace.
 const LAYER_STYLES: &[(&str, Style)] = &[
@@ -144,7 +172,20 @@ const LAYER_STYLES: &[(&str, Style)] = &[
     ("cosmic-osk", Style::FromBottom),
     ("app-library", Style::Grow),
     (WORKSPACE_OVERVIEW_NAMESPACE, Style::Shrink),
+    ("launcher", Style::Pop),
+    ("dialog", Style::Pop),
+    ("osd", Style::Pop),
+    ("notifications", Style::Banner),
+    ("Dock", Style::Rise),
 ];
+
+/// Those that belong to the gestures of the tablet mode. In desktop mode they are left alone.
+fn is_animated(style: Style) -> bool {
+    match style {
+        Style::Shrink => tablet::motion(),
+        _ => tablet::effects(),
+    }
+}
 
 pub fn layer_style(namespace: &str) -> Option<Style> {
     LAYER_STYLES
@@ -215,15 +256,79 @@ impl Style {
             Style::FromBottom => placement.offset.y = geometry.size.h * away.max(0.0),
             Style::Grow => placement.scale = 1.0 - 0.08 * away,
             Style::Shrink => placement.scale = 1.0 + 0.08 * away,
+            Style::Pop => placement.scale = 1.0 - 0.05 * away,
+            Style::Unlock => placement.scale = 1.0 + 0.06 * away,
+            Style::Banner => placement.offset.y = -SHORT_WAY * away.max(0.0),
+            Style::Rise => placement.offset.y = SHORT_WAY * away.max(0.0),
+            Style::Menu { below: true } => placement.offset.y = -MENU_WAY * away.max(0.0),
+            Style::Menu { below: false } => placement.offset.y = MENU_WAY * away.max(0.0),
         }
         placement.alpha = match self {
-            Style::Grow | Style::Shrink => openness.clamp(0.0, 1.0),
+            Style::Grow
+            | Style::Shrink
+            | Style::Pop
+            | Style::Banner
+            | Style::Rise
+            | Style::Menu { .. }
+            | Style::Unlock => openness.clamp(0.0, 1.0),
             // The shade dims the whole screen, so it must not start at full strength.
             Style::FromTop => (openness * 2.0).clamp(0.0, 1.0),
             Style::FromBottom => 1.0,
         } as f32;
         placement
     }
+
+    /// The same for a surface on an output of this size. One that dims the whole output must not
+    /// show its edges.
+    fn placement_on(
+        self,
+        output: Size<i32, Logical>,
+        geometry: Rectangle<i32, Logical>,
+        openness: f64,
+    ) -> Placement {
+        let mut placement = self.placement(geometry, openness);
+        let fills = geometry.size.w >= output.w && geometry.size.h >= output.h;
+        if self == Style::Pop && fills {
+            placement.scale = 1.0;
+        }
+        placement
+    }
+}
+
+/// A menu that is open. It is kept with its surface, because that is all there is where menus are
+/// drawn.
+#[derive(Debug, Clone)]
+struct Popup {
+    output: Output,
+    style: Style,
+    glide: Glide,
+    /// Where its surface was drawn last on the output
+    location: Option<Point<f64, Logical>>,
+}
+
+type PopupState = Mutex<Option<Popup>>;
+
+/// Where a menu is while it opens: how far it is off its place, and its alpha. `location` is where
+/// its surface belongs, relative to the output.
+pub fn popup_placement(surface: &WlSurface, location: Point<f64, Logical>) -> (f64, f32) {
+    with_states(surface, |states| {
+        let Some(state) = states.data_map.get::<PopupState>() else {
+            return (0.0, 1.0);
+        };
+        let mut state = state.lock().unwrap();
+        let Some(popup) = state.as_mut() else {
+            return (0.0, 1.0);
+        };
+        popup.location = Some(location);
+        let openness = popup.glide.value(Instant::now());
+        let placement = popup.style.placement(Rectangle::default(), openness);
+        (placement.offset.y, placement.alpha)
+    })
+}
+
+/// Whether a popup is below what it belongs to, both relative to its parent.
+fn is_below(popup: Rectangle<i32, Logical>, anchor: Rectangle<i32, Logical>) -> bool {
+    2 * popup.loc.y + popup.size.h >= 2 * anchor.loc.y + anchor.size.h
 }
 
 /// Renderers that have drawn something, needed to find the textures of a surface.
@@ -267,6 +372,19 @@ impl Snapshot {
                 last.0.lock().unwrap().clone()
             })
         })
+    }
+
+    /// Whether [`of_hidden`](Self::of_hidden) shows `surface` with a size it does not have any more,
+    /// because no renderer has seen its new content.
+    pub fn is_outdated(surface: &WlSurface) -> bool {
+        let other_size = with_states(surface, |states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+            let size = data.lock().unwrap().view()?.dst;
+            let last = states.data_map.get::<LastFrame>()?.0.lock().unwrap();
+            // The root is the last one.
+            Some(last.as_ref()?.0.last()?.view.dst != size)
+        });
+        other_size == Some(true) && Snapshot::new(surface).is_none()
     }
 
     /// `None` if a part of the surface has not been drawn yet.
@@ -448,7 +566,7 @@ impl Snapshot {
 /// Remember what a window or shell surface looks like. Must be called before a commit is processed
 /// and before a surface is destroyed, because both drop the textures.
 pub fn keep_last_frame(surface: &WlSurface) {
-    if !tablet::motion() {
+    if !tablet::effects() {
         return;
     }
     let mut root = surface.clone();
@@ -457,7 +575,7 @@ pub fn keep_last_frame(surface: &WlSurface) {
     }
     if !matches!(
         get_role(&root),
-        Some(XDG_TOPLEVEL_ROLE | LAYER_SURFACE_ROLE)
+        Some(XDG_TOPLEVEL_ROLE | LAYER_SURFACE_ROLE | XDG_POPUP_ROLE)
     ) {
         return;
     }
@@ -486,6 +604,8 @@ struct AppMotion {
     phase: AppPhase,
     /// How far it is beside its place. After the finger is gone the glide leads back from there.
     aside: (f64, Option<Glide>),
+    /// The same for how far it is below its place, if it is moved by a pinch
+    below: (f64, Option<Glide>),
     /// Where it was when the finger took it out of another motion, and how far it has caught up
     caught: Option<(Placement, Glide)>,
     /// Its last frame, which is drawn in place of its windows
@@ -495,6 +615,10 @@ struct AppMotion {
     /// They show up when the finger pauses, to tell that letting go opens the overview: 1 when
     /// they are there
     attached: Glide,
+    /// How far the home screen had come to the front when the application was let go
+    depth: f64,
+    /// It does not fill the screen, so the home screen stays in view.
+    floats: bool,
 }
 
 /// All values are the distance from the bottom edge, as a part of the output height.
@@ -506,13 +630,31 @@ enum AppPhase {
     Returning(Glide),
     /// Gives way to the home screen, from where the finger has left it. The last two are the
     /// offset, which goes on at the speed of the finger.
-    GoingHome(Placement, Glide, Glide, Glide),
+    GoingHome(Placement, Glide, Glide, Glide, Gone),
     /// Comes back from the home screen, from the place that was touched
-    Coming(Placement, Glide),
+    ///
+    /// With a card below it, it fades in by itself.
+    Coming(Placement, Glide, Option<Glide>),
 }
 
-/// What is left of the application when it is gone from the home screen
+/// What becomes of the application on the home screen
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Gone {
+    /// It fades away in the middle.
+    Away,
+    /// It turns into its icon and has this scale then.
+    Icon(f64),
+}
+
+/// What is left of the application when it is gone from the home screen without an icon there
 const HOME_SCALE: f64 = 0.3;
+
+/// How visible an application is that has made `progress` of the way into its icon. It stays solid
+/// until it is small.
+fn icon_alpha(progress: f64) -> f64 {
+    let fade = ((progress - 0.6) / 0.35).clamp(0.0, 1.0);
+    1.0 - fade * fade * (3.0 - 2.0 * fade)
+}
 /// The size at which an application starts to grow, and how visible it is
 const COMING_SCALE: f64 = 0.18;
 
@@ -522,10 +664,27 @@ impl AppMotion {
             output: output.clone(),
             phase,
             aside: (0.0, None),
+            below: (0.0, None),
             caught: None,
             main: None,
             beside: Vec::new(),
             attached: Glide::new(0.0, 0.0, 0.0, Instant::now()),
+            depth: 0.0,
+            floats: false,
+        }
+    }
+
+    /// How far the home screen has come to the front: 1 when it is there. It comes with the finger
+    /// and goes on from there.
+    fn home_depth(&self, now: Instant) -> f64 {
+        match self.phase {
+            AppPhase::Following(_) | AppPhase::Leaving(_) | AppPhase::Returning(_) => {
+                (self.value(now) / 0.45).clamp(0.0, 1.0)
+            }
+            AppPhase::GoingHome(_, glide, ..) => {
+                self.depth + (1.0 - self.depth) * glide.value(now).clamp(0.0, 1.0)
+            }
+            AppPhase::Coming(_, glide, _) => 1.0 - glide.value(now).clamp(0.0, 1.0),
         }
     }
 
@@ -542,22 +701,34 @@ impl AppMotion {
         let size = self.output.geometry().size.as_logical();
         let mut placement = app_placement(size, self.value(now));
         match self.phase {
-            AppPhase::GoingHome(from, glide, x, y) => {
+            AppPhase::GoingHome(from, glide, x, y, gone) => {
+                let progress = glide.value(now);
                 let away = Placement {
-                    scale: HOME_SCALE,
+                    scale: match gone {
+                        Gone::Away => HOME_SCALE,
+                        Gone::Icon(scale) => scale,
+                    },
                     alpha: 0.0,
                     ..placement
                 };
-                return Placement {
+                let mut there = Placement {
                     offset: Point::new(x.value(now), y.value(now)),
-                    ..from.towards(&away, glide.value(now))
+                    ..from.towards(&away, progress)
                 };
+                if let Gone::Icon(_) = gone {
+                    there.alpha = from.alpha * icon_alpha(progress) as f32;
+                }
+                return there;
             }
-            AppPhase::Coming(from, glide) => {
+            AppPhase::Coming(from, glide, fade) => {
                 let progress = glide.value(now);
-                return Placement {
+                let alpha = match fade {
+                    Some(fade) => fade.value(now),
                     // It is there before it is large.
-                    alpha: (progress * 3.0).clamp(0.0, 1.0) as f32,
+                    None => progress * 3.0,
+                };
+                return Placement {
+                    alpha: alpha.clamp(0.0, 1.0) as f32,
                     ..from.towards(&placement, progress)
                 };
             }
@@ -566,6 +737,8 @@ impl AppMotion {
         placement.scale *= 1.0 - PAUSE_SHRINK * self.attached.value(now);
         let (aside, back) = self.aside;
         placement.offset.x += back.map_or(aside, |glide| glide.value(now));
+        let (below, back) = self.below;
+        placement.offset.y += back.map_or(below, |glide| glide.value(now));
         match &self.caught {
             Some((from, glide)) if !glide.done(now) => from.towards(&placement, glide.value(now)),
             _ => placement,
@@ -576,18 +749,23 @@ impl AppMotion {
     fn glides(&self, now: Instant) -> bool {
         let phase = match self.phase {
             AppPhase::Following(_) => false,
-            AppPhase::Leaving(glide) | AppPhase::Returning(glide) | AppPhase::Coming(_, glide) => {
-                !glide.done(now)
+            AppPhase::Leaving(glide) | AppPhase::Returning(glide) => !glide.done(now),
+            AppPhase::Coming(_, glide, fade) => {
+                !glide.done(now) || fade.is_some_and(|fade| !fade.done(now))
             }
-            AppPhase::GoingHome(_, glide, x, y) => !(glide.done(now) && x.done(now) && y.done(now)),
+            AppPhase::GoingHome(_, glide, x, y, _) => !(glide.done(now) && x.done(now) && y.done(now)),
         };
         let runs = |glide: Option<Glide>| glide.is_some_and(|glide| !glide.done(now));
         phase
             || !self.attached.done(now)
             || runs(self.aside.1)
+            || runs(self.below.1)
             || runs(self.caught.map(|(_, glide)| glide))
     }
 }
+
+/// How visible the home screen is behind an application that has just started to move
+const HOME_BACK: f64 = 0.35;
 
 /// How much smaller the application gets when the finger pauses
 const PAUSE_SHRINK: f64 = 0.05;
@@ -605,6 +783,16 @@ fn app_placement(output_size: Size<i32, Logical>, distance: f64) -> Placement {
         center: Point::new(w / 2.0, h / 2.0),
         scale,
         alpha: 1.0,
+    }
+}
+
+/// The distance at which [`app_placement`] has this scale
+fn distance_for(scale: f64) -> f64 {
+    let distance = (1.0 - scale) / 1.1;
+    if distance > 0.5 {
+        (0.5 + (0.45 - scale) / 0.35).min(0.9)
+    } else {
+        distance.max(0.0)
     }
 }
 
@@ -664,8 +852,9 @@ pub struct Page {
     pub pictures: Vec<Picture>,
     /// Of all of it, relative to the output
     pub geometry: Rectangle<f64, Logical>,
-    /// The dialogs above it with their locations, front to back
-    pub dialogs: Vec<(Snapshot, Point<f64, Logical>)>,
+    /// The dialogs above it with their locations and the index of the picture they belong to, front
+    /// to back
+    pub dialogs: Vec<(Snapshot, Point<f64, Logical>, usize)>,
     /// Whether it fills the area above the gesture bar
     pub fills_zone: bool,
     /// Of what is behind two windows, and of the handle between them
@@ -692,6 +881,36 @@ impl Page {
             _ => None,
         }
     }
+
+    /// Take the second one of two windows out. Both keep their places.
+    pub fn take_second(&mut self) -> Option<Page> {
+        if self.pictures.len() < 2 {
+            return None;
+        }
+        let picture = self.pictures.pop()?;
+        let is_second = |dialog: &mut (_, _, usize)| std::mem::take(&mut dialog.2) == 1;
+        let dialogs = self.dialogs.extract_if(.., is_second).collect();
+        self.geometry = self.pictures[0].geometry;
+        self.fills_zone = false;
+        Some(Page {
+            side: self.side,
+            geometry: picture.geometry,
+            pictures: vec![picture],
+            dialogs,
+            fills_zone: false,
+            ids: [Id::new(), Id::new()],
+        })
+    }
+
+    /// The opposite, where both together have this `geometry`
+    pub fn join(&mut self, second: Page, geometry: Rectangle<f64, Logical>) {
+        let dialogs = second.dialogs.into_iter();
+        self.dialogs
+            .extend(dialogs.map(|(snapshot, location, _)| (snapshot, location, 1)));
+        self.pictures.extend(second.pictures);
+        self.geometry = geometry;
+        self.fills_zone = true;
+    }
 }
 
 /// How to draw a [`Page`]
@@ -702,6 +921,12 @@ pub struct Look {
     pub radius: f64,
     /// Alpha of the strip below it that belongs to the gesture bar
     pub strip: f32,
+    /// Show the window with this geometry instead of its own, cut and not resized.
+    pub crop: Option<Rectangle<f64, Logical>>,
+    /// How far the dialogs are beside their places then
+    pub aside: Point<f64, Logical>,
+    /// How far each of two windows is below its place on the page
+    pub lifts: [f64; 2],
 }
 
 impl Look {
@@ -711,16 +936,22 @@ impl Look {
             placement,
             radius: 0.0,
             strip: placement.alpha,
+            crop: None,
+            aside: Point::default(),
+            lifts: [0.0; 2],
         }
     }
 
     /// It turns into a card while it gets smaller.
-    fn card(placement: Placement) -> Look {
+    pub fn card(placement: Placement) -> Look {
         let card = ((1.0 - placement.scale) / 0.15).clamp(0.0, 1.0);
         Look {
             placement,
             radius: recents::RADIUS * card,
             strip: placement.alpha * (1.0 - card) as f32,
+            crop: None,
+            aside: Point::default(),
+            lifts: [0.0; 2],
         }
     }
 }
@@ -826,6 +1057,11 @@ pub struct Motion {
     slide: Option<Slide>,
     recents: Option<Recents>,
     back: Option<BackMotion>,
+    /// The menu that was opened last, see [`Popup`]
+    menus: Option<Glide>,
+    /// An application that starts from the home screen
+    splash: Option<Splash>,
+    splashes: u32,
     /// Between two applications that share the output
     pub divider: Option<DividerMotion>,
     /// One more frame is needed to show the final state
@@ -842,6 +1078,8 @@ impl Motion {
         self.slide = None;
         self.recents = None;
         self.back = None;
+        self.menus = None;
+        self.splash = None;
         self.divider = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -855,6 +1093,8 @@ impl Motion {
                 Phase::Waiting => false,
                 Phase::Following(glide) | Phase::Moving(glide) => !glide.done(now),
             })
+            || self.menus.is_some_and(|glide| !glide.done(now))
+            || self.splash.as_ref().is_some_and(|splash| splash.glides(now))
             || self.app.as_ref().is_some_and(|app| app.glides(now))
             || self.back.as_ref().is_some_and(|back| {
                 !back.armed.done(now) || back.leaving.is_some_and(|glide| !glide.done(now))
@@ -928,6 +1168,14 @@ impl Motion {
             self.back = None;
             arrived = true;
         }
+        if self.splash.as_ref().is_some_and(|splash| splash.is_over(now)) {
+            self.splash = None;
+            arrived = true;
+        }
+        if self.menus.is_some_and(|glide| glide.done(now)) {
+            self.menus = None;
+            arrived = true;
+        }
         if (self.divider.as_ref()).is_some_and(|divider| divider.is_over(now)) {
             self.divider = None;
             arrived = true;
@@ -981,10 +1229,7 @@ impl Motion {
     }
 
     pub fn layer_mapped(&mut self, layer: &LayerSurface, output: &Output) {
-        if !tablet::motion() {
-            return;
-        }
-        if let Some(style) = layer_style(layer.namespace()) {
+        if let Some(style) = layer_style(layer.namespace()).filter(|style| is_animated(*style)) {
             self.layers.push(LayerMotion {
                 layer: layer.clone(),
                 output: output.clone(),
@@ -1228,6 +1473,19 @@ impl Motion {
     /// The finger that moves the application is `distance` above the bottom edge, as a part of the
     /// output height, and `aside` to the right of where it started.
     pub fn move_app(&mut self, output: &Output, distance: f64, aside: f64) {
+        self.app_follows(output, distance, aside, 0.0);
+    }
+
+    /// Several fingers make the application smaller: it has the size `scale` and is `offset` beside
+    /// its place in the middle.
+    pub fn pinch_app(&mut self, output: &Output, scale: f64, offset: Point<f64, Logical>) {
+        let distance = distance_for(scale);
+        let size = output.geometry().size.as_logical();
+        let below = offset.y - app_placement(size, distance).offset.y;
+        self.app_follows(output, distance, offset.x, below);
+    }
+
+    fn app_follows(&mut self, output: &Output, distance: f64, aside: f64, below: f64) {
         let now = Instant::now();
         let app = self.app.take().filter(|app| app.output == *output);
         let slide = self.slide.take().filter(|slide| slide.output == *output);
@@ -1247,7 +1505,10 @@ impl Motion {
         }
         app.phase = AppPhase::Following(distance);
         app.aside = (aside, None);
+        app.below = (below, None);
         self.app = Some(app);
+        // One of the fingers may have been on the divider, which would still draw both applications.
+        self.divider = None;
         self.dirty.store(true, Ordering::SeqCst);
     }
 
@@ -1292,20 +1553,39 @@ impl Motion {
 
     /// The windows give way to the home screen. `velocity` is that of the finger, to the right and
     /// upwards, in logical pixels per second.
-    pub fn send_app_home(&mut self, output: &Output, velocity: (f64, f64)) {
+    ///
+    /// `icon` is where the home screen shows the application, relative to the output.
+    pub fn send_app_home(
+        &mut self,
+        output: &Output,
+        velocity: (f64, f64),
+        icon: Option<Rectangle<f64, Logical>>,
+    ) {
         let now = Instant::now();
         let app = self.app.take().filter(|app| app.output == *output);
         let mut app = app.unwrap_or_else(|| AppMotion::new(output, AppPhase::Following(0.0)));
         if !matches!(app.phase, AppPhase::GoingHome(..)) {
             let from = app.placement(now);
-            let height = output.geometry().size.h as f64;
+            app.depth = app.home_depth(now);
+            let size = output.geometry().size.to_f64();
+            let height = size.h;
+            let (gone, x, y) = match icon {
+                Some(icon) => {
+                    let scale = (icon.size.w / size.w).max(icon.size.h / size.h);
+                    let x = icon.loc.x + (icon.size.w - size.w) / 2.0;
+                    let y = icon.loc.y + (icon.size.h - size.h) / 2.0;
+                    (Gone::Icon(scale), x, y)
+                }
+                None => (Gone::Away, 0.0, -0.08 * height),
+            };
             // Faster than this it would be gone before anybody sees where to.
             let limit = |speed: f64| speed.clamp(-3000.0, 3000.0);
             app.phase = AppPhase::GoingHome(
                 from,
                 Glide::new(0.0, 1.0, 0.0, now),
-                Glide::new(from.offset.x, 0.0, limit(velocity.0), now),
-                Glide::new(from.offset.y, -0.08 * height, -limit(velocity.1), now),
+                Glide::new(from.offset.x, x, limit(velocity.0), now),
+                Glide::new(from.offset.y, y, -limit(velocity.1), now),
+                gone,
             );
         }
         app.caught = None;
@@ -1320,7 +1600,11 @@ impl Motion {
         output: &Output,
         window: &CosmicSurface,
         from: Option<Point<f64, Logical>>,
+        floats: bool,
     ) {
+        let now = Instant::now();
+        let splash = (self.splash.as_mut()).filter(|splash| splash.output == *output);
+        let card = splash.and_then(|splash| splash.cover(now));
         if let Some(recents) = self.recents.as_mut().filter(|r| r.output == *output) {
             if recents.open(window, Instant::now()) {
                 self.app = None;
@@ -1339,7 +1623,17 @@ impl Motion {
             self.dirty.store(true, Ordering::SeqCst);
             return;
         }
-        let now = Instant::now();
+        if let Some((start, glide)) = card {
+            // Its card is there already, or on its way. It goes on with it.
+            let fade = Glide::new(0.0, 1.0, 0.0, now);
+            let phase = AppPhase::Coming(start, glide, Some(fade));
+            self.app = Some(AppMotion {
+                floats,
+                ..AppMotion::new(output, phase)
+            });
+            self.dirty.store(true, Ordering::SeqCst);
+            return;
+        }
         let leaving = self
             .app
             .as_ref()
@@ -1353,9 +1647,46 @@ impl Motion {
                 ..rest
             }
         });
-        let phase = AppPhase::Coming(start, Glide::new(0.0, 1.0, 0.0, now));
-        self.app = Some(AppMotion::new(output, phase));
+        let phase = AppPhase::Coming(start, Glide::new(0.0, 1.0, 0.0, now), None);
+        self.app = Some(AppMotion {
+            floats,
+            ..AppMotion::new(output, phase)
+        });
         self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    pub fn splash_serial(&mut self) -> u32 {
+        self.splashes = self.splashes.wrapping_add(1);
+        self.splashes
+    }
+
+    /// An application starts.
+    pub fn show_splash(&mut self, splash: Splash) {
+        // One that is just closing has no place here any more.
+        self.app = None;
+        self.splash = Some(splash);
+        self.redraw();
+    }
+
+    /// The card on `output` if there is one, also while it goes away
+    pub fn splash_on(&self, output: &Output) -> Option<&Splash> {
+        self.splash.as_ref().filter(|splash| splash.output == *output)
+    }
+
+    pub fn waiting_splash(&self, output: &Output) -> Option<&Splash> {
+        self.splash_on(output).filter(|splash| splash.waits())
+    }
+
+    /// Its application does not come, or the user does not want it any more. With a `serial` only
+    /// that one is meant. Returns the output that has to be drawn.
+    pub fn leave_splash(&mut self, serial: Option<u32>) -> Option<Output> {
+        let splash = self.splash.as_mut().filter(|splash| {
+            splash.waits() && serial.is_none_or(|serial| serial == splash.serial)
+        })?;
+        splash.leave(Instant::now());
+        let output = splash.output.clone();
+        self.redraw();
+        Some(output)
     }
 
     /// Let go of the application: it gets out of the way of what opens next, or returns.
@@ -1364,6 +1695,7 @@ impl Motion {
         if let Some(app) = self.app.as_mut() {
             let from = app.value(now);
             app.aside.1 = Some(Glide::new(app.aside.0, 0.0, 0.0, now));
+            app.below.1 = Some(Glide::new(app.below.0, 0.0, 0.0, now));
             app.phase = if leave {
                 AppPhase::Leaving(Glide::new(from, from.max(0.45), velocity, now))
             } else {
@@ -1478,8 +1810,7 @@ impl Motion {
             .chain(
                 self.recents_on(output)
                     .into_iter()
-                    .flat_map(move |recents| recents.pages(now))
-                    .map(|(page, placement)| (page, Look::card(placement))),
+                    .flat_map(move |recents| recents.pages(now)),
             )
     }
 
@@ -1503,6 +1834,11 @@ impl Motion {
 
     pub fn recents_output(&self) -> Option<Output> {
         self.recents.as_ref().map(|recents| recents.output.clone())
+    }
+
+    /// The same to change it
+    pub fn recents_mut(&mut self) -> Option<&mut Recents> {
+        self.recents.as_mut()
     }
 
     /// The overview if it can be used
@@ -1560,7 +1896,7 @@ impl Motion {
             return 0.0;
         };
         let goes = match app.phase {
-            AppPhase::GoingHome(_, glide, ..) | AppPhase::Coming(_, glide) => glide.value(now),
+            AppPhase::GoingHome(_, glide, ..) | AppPhase::Coming(_, glide, _) => glide.value(now),
             _ => 0.0,
         };
         (app.attached.value(now) * (1.0 - goes)).clamp(0.0, 1.0)
@@ -1596,16 +1932,14 @@ impl Motion {
             .iter()
             .position(|motion| motion.layer == *layer)
             .map(|idx| self.layers.swap_remove(idx));
-        if !tablet::motion() {
-            return;
-        }
         let now = Instant::now();
         let (openness, velocity) = match motion {
             None => (1.0, 0.0),
             Some(motion) if matches!(motion.phase, Phase::Waiting) => return,
             Some(motion) => self.openness(&motion, now),
         };
-        let Some(style) = layer_style(layer.namespace()) else {
+        let style = layer_style(layer.namespace()).filter(|style| is_animated(*style));
+        let Some(style) = style else {
             return;
         };
         let Some(geometry) = layer_map_for_output(output).placed_layer_geometry(layer) else {
@@ -1626,6 +1960,100 @@ impl Motion {
             glide: Glide::new(openness, 0.0, velocity, now),
             held: false,
         });
+    }
+
+    /// A menu has something to show, or nothing any more.
+    pub fn popup_committed(&mut self, popup: &PopupKind, output: Option<&Output>) {
+        let surface = popup.wl_surface();
+        if with_renderer_surface_state(surface, |state| state.buffer().is_none()).unwrap_or(true) {
+            self.popup_closed(surface);
+            return;
+        }
+        let (Some(output), true) = (output, tablet::effects()) else {
+            return;
+        };
+        // What helps with typing must be there at once.
+        let PopupKind::Xdg(xdg) = popup else { return };
+        let new = with_states(surface, |states| {
+            let state = states
+                .data_map
+                .get_or_insert_threadsafe(PopupState::default);
+            state.lock().unwrap().is_none()
+        });
+        if !new {
+            return;
+        }
+        let now = Instant::now();
+        let below = xdg.with_pending_state(|state| {
+            is_below(state.geometry, state.positioner.anchor_rect)
+        });
+        // Going from one menu to the next is no opening: the next one is there at once.
+        let count = self.closing.len();
+        self.closing.retain(|closing| {
+            !(matches!(closing.style, Style::Menu { .. }) && closing.output == *output)
+        });
+        let from = if self.closing.len() < count { 1.0 } else { 0.0 };
+        let glide = Glide::new(from, 1.0, 0.0, now);
+        with_states(surface, |states| {
+            let state = states.data_map.get::<PopupState>().unwrap();
+            *state.lock().unwrap() = Some(Popup {
+                output: output.clone(),
+                style: Style::Menu { below },
+                glide,
+                location: None,
+            });
+        });
+        self.menus = Some(glide);
+        self.redraw();
+    }
+
+    /// The last frame of a menu fades away. Must be called while its surface is still there.
+    pub fn popup_closed(&mut self, surface: &WlSurface) {
+        let popup = with_states(surface, |states| {
+            let state = states.data_map.get::<PopupState>()?;
+            state.lock().unwrap().take()
+        });
+        let Some(popup) = popup.filter(|_| tablet::effects()) else {
+            return;
+        };
+        let (Some(location), Some(snapshot)) = (popup.location, Snapshot::take(surface)) else {
+            return;
+        };
+        let now = Instant::now();
+        self.closing.push(Closing {
+            snapshot,
+            namespace: None,
+            output: popup.output,
+            place: Place::Layer(Layer::Overlay),
+            location,
+            geometry: Rectangle::default(),
+            style: popup.style,
+            glide: Glide::new(popup.glide.value(now), 0.0, popup.glide.velocity(now), now),
+            held: false,
+        });
+        self.redraw();
+    }
+
+    /// The lock screen on `output` is gone, because the user has unlocked it.
+    pub fn unlocked(&mut self, surface: &WlSurface, output: &Output) {
+        if !tablet::effects() {
+            return;
+        }
+        // Only what is on the output now, which nothing has replaced.
+        if let Some(snapshot) = Snapshot::new(surface) {
+            self.closing.push(Closing {
+                snapshot,
+                namespace: None,
+                output: output.clone(),
+                place: Place::Layer(Layer::Overlay),
+                location: Point::default(),
+                geometry: Rectangle::from_size(output.geometry().size.as_logical()),
+                style: Style::Unlock,
+                glide: Glide::new(1.0, 0.0, 0.0, Instant::now()),
+                held: false,
+            });
+        }
+        self.redraw();
     }
 
     /// `location` is that of the surface, `geometry` that of the window, both on the output.
@@ -1671,11 +2099,24 @@ impl Motion {
                     Some(recents) if !recents.is_open() && recents.hides_home() => 1.0,
                     _ => 0.0,
                 });
-            return (overview > 0.0).then(|| Style::Grow.placement(geometry, 1.0 - overview));
+            // It comes to the front while the application leaves, and steps back for the next one.
+            let app = (self.app.as_ref()).filter(|app| app.output == *output && !app.floats);
+            let depth = match (app, self.splash_on(output)) {
+                (Some(app), _) => app.home_depth(now),
+                (None, Some(splash)) => splash.home_depth(now),
+                (None, None) => 1.0,
+            };
+            if overview > 0.0 {
+                return Some(Style::Grow.placement(geometry, 1.0 - overview));
+            }
+            // It gets larger behind the application, because it would show its edges if it shrank.
+            let openness = HOME_BACK + (1.0 - HOME_BACK) * depth;
+            return (openness < 1.0).then(|| Style::Shrink.placement(geometry, openness));
         }
         let motion = self.layers.iter().find(|motion| motion.layer == *layer)?;
         let (openness, _) = self.openness(motion, now);
-        Some(motion.style.placement(geometry, openness))
+        let size = output.geometry().size.as_logical();
+        Some(motion.style.placement_on(size, geometry, openness))
     }
 
     /// The snapshots at `place`, with the location of the surface and how to move it.
@@ -1690,9 +2131,11 @@ impl Motion {
             .rev()
             .filter(move |closing| closing.output == *output && closing.place == place)
             .map(move |closing| {
-                let placement = closing
-                    .style
-                    .placement(closing.geometry, self.closing_openness(closing, now));
+                let placement = closing.style.placement_on(
+                    closing.output.geometry().size.as_logical(),
+                    closing.geometry,
+                    self.closing_openness(closing, now),
+                );
                 (&closing.snapshot, closing.location, placement)
             })
     }
@@ -1782,6 +2225,43 @@ mod tests {
         assert_eq!(Style::Grow.placement(geometry, 0.0).alpha, 0.0);
         // Too much speed must not lift the keyboard off its edge.
         assert_eq!(Style::FromBottom.placement(geometry, 1.1).offset.y, 0.0);
+    }
+
+    #[test]
+    fn the_curve_starts_at_once_and_ends_at_its_end() {
+        use keyframe::EasingFunction;
+        assert_eq!(Settle.y(0.0), 0.0);
+        assert!((Settle.y(1.0) - 1.0).abs() < 1e-9);
+        assert!(Settle.y(0.5) > 0.85);
+        assert!((1..=100).all(|i| Settle.y(i as f64 / 100.0) > Settle.y((i - 1) as f64 / 100.0)));
+    }
+
+    #[test]
+    fn menus_come_out_of_what_they_belong_to() {
+        let anchor = Rectangle::new((10, 100).into(), (40, 20).into());
+        let menu = |y| Rectangle::new((10, y).into(), (200, 300).into());
+        assert!(is_below(menu(120), anchor));
+        assert!(!is_below(menu(-200), anchor));
+        let start = |below| Style::Menu { below }.placement(menu(0), 0.0);
+        assert_eq!((start(true).offset.y, start(true).alpha), (-MENU_WAY, 0.0));
+        assert_eq!(start(false).offset.y, MENU_WAY);
+    }
+
+    #[test]
+    fn a_dialog_that_dims_the_screen_shows_no_edges() {
+        let screen = Size::new(1280, 800);
+        let full = Style::Pop.placement_on(screen, Rectangle::from_size(screen), 0.3);
+        assert_eq!(full.scale, 1.0);
+        let small = Rectangle::new((400, 200).into(), (400, 300).into());
+        assert!(Style::Pop.placement_on(screen, small, 0.3).scale < 1.0);
+    }
+
+    #[test]
+    fn an_application_is_solid_until_it_is_small() {
+        assert_eq!(icon_alpha(0.0), 1.0);
+        assert_eq!(icon_alpha(0.6), 1.0);
+        assert_eq!(icon_alpha(1.0), 0.0);
+        assert!(icon_alpha(0.8) < icon_alpha(0.7));
     }
 
     #[test]

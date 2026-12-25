@@ -121,6 +121,12 @@ pub struct CosmicCompConfig {
     pub tablet_motion: bool,
     /// Show a handle for the bottom edge swipes in tablet mode. Needs an action for `bottom`
     pub tablet_gesture_bar: bool,
+    /// Hold a finger on a text field in tablet mode to magnify it, and drag to move its cursor
+    pub tablet_text_magnifier: bool,
+    /// Four or five fingers in tablet mode: pinch to go home, swipe up for the home screen or the
+    /// overview, swipe to the side for the next application. They do what the swipes from the
+    /// bottom edge do and need these
+    pub tablet_multitouch_gestures: bool,
     pub activation_policy: ActivationPolicy,
     pub decoration_preference: DecorationPreference,
 }
@@ -166,6 +172,8 @@ impl Default for CosmicCompConfig {
             tablet_mode: false,
             tablet_motion: true,
             tablet_gesture_bar: true,
+            tablet_text_magnifier: true,
+            tablet_multitouch_gestures: true,
             activation_policy: ActivationPolicy::default(),
             decoration_preference: DecorationPreference::default(),
         }

@@ -7,12 +7,14 @@
 //! stay open. The next window that gets the focus brings them back.
 
 use super::{CosmicSurface, Shell, focus::target::KeyboardFocusTarget, tablet};
-use crate::{state::State, utils::prelude::*};
+use crate::{
+    state::State, utils::prelude::*, wayland::handlers::toplevel_management::icon_rectangle,
+};
 use smithay::{
     desktop::layer_map_for_output,
     input::Seat,
     output::Output,
-    utils::{Logical, Point},
+    utils::{Logical, Point, Rectangle},
     wayland::{
         seat::WaylandFocus,
         shell::wlr_layer::{ExclusiveZone, KeyboardInteractivity, Layer},
@@ -25,6 +27,9 @@ pub const NAMESPACE: &str = "cosmic-ext-tablet-home";
 pub const RESET: &str = "cosmic-ext-tablet-home home";
 /// Shows all applications on the home screen
 pub const SHOW_APPS: &str = "cosmic-ext-tablet-home apps";
+
+/// A finger hits the row of an icon if it is this close above or below it.
+const ROW: f64 = 14.0;
 
 /// The outputs that show the home screen instead of windows
 #[derive(Debug, Default)]
@@ -87,6 +92,24 @@ impl Shell {
         self.home.touch = Some(position);
     }
 
+    /// Where a finger was last seen on `output`
+    pub fn touched_on(&self, output: &Output) -> Option<Point<f64, Logical>> {
+        let geometry = output.geometry().to_f64();
+        (self.home.touch)
+            .filter(|position| geometry.contains(*position))
+            .map(|position| (position - geometry.loc).as_logical())
+    }
+
+    /// Where the home screen shows the application on screen, relative to the output
+    pub fn icon_on_home(
+        &self,
+        output: &Output,
+        seat: &Seat<State>,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let window = self.app_on(self.active_space(output)?, seat)?;
+        Some(icon_rectangle(output, &window)?.as_logical().to_f64())
+    }
+
     /// What gets the keyboard on the home screen: its surface, if it asks for it.
     pub fn home_focus(&self, output: &Output) -> Option<KeyboardFocusTarget> {
         layer_map_for_output(output)
@@ -119,14 +142,20 @@ impl Shell {
             set.previously_active = None;
         }
         if tablet::motion() {
-            let geometry = output.geometry().to_f64();
-            let from: Option<Point<f64, Logical>> = self
-                .home
-                .touch
-                .filter(|position| geometry.contains(*position))
-                .map(|position| (position - geometry.loc).as_logical());
-            self.motion
-                .bring_app(&output, &self.main_window(window), from);
+            let main = self.main_window(window);
+            let touched = self.touched_on(&output);
+            // It was opened by its icon, or by something else that shows it.
+            let icon = icon_rectangle(&output, &main).map(|icon| icon.as_logical().to_f64());
+            let icon = icon.filter(|icon| {
+                touched.is_none_or(|touched| {
+                    (icon.loc.y - ROW..icon.loc.y + icon.size.h + ROW).contains(&touched.y)
+                })
+            });
+            let from = icon
+                .map(|icon| icon.loc + icon.size.downscale(2.0).to_point())
+                .or(touched);
+            let fills = main.is_maximized(false) || main.is_fullscreen(false);
+            self.motion.bring_app(&output, &main, from, !fills);
         }
     }
 }

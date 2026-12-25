@@ -98,6 +98,8 @@ pub mod back;
 pub mod client_touches;
 pub mod edge_swipe;
 pub mod gestures;
+pub mod loupe;
+pub mod multi_touch;
 pub mod osk;
 pub mod recents;
 pub mod swipe_up;
@@ -1642,9 +1644,16 @@ impl State {
                     std::mem::drop(shell);
 
                     self.common.touch_points += 1;
+                    if self.common.touch_points > 1 {
+                        self.loupe_stop();
+                    }
                     self.common.touch_source = Some(backend_id.clone());
                     let slot = event.slot();
-                    if self.recents_down(&seat, &output, position, Some(slot), event.time())
+                    if self.multi_touch_down(&seat, &output, position, slot, event.time()) {
+                        return;
+                    }
+                    if self.splash_down(&output, position)
+                        || self.recents_down(&seat, &output, position, Some(slot), event.time())
                         || self.edge_swipe_down(&seat, &output, position, slot, event.time())
                         || self.divider_down(&output, position, Some(slot))
                     {
@@ -1669,6 +1678,7 @@ impl State {
                         && let Some(surface) = target.wl_surface()
                     {
                         self.osk_finger_down(&seat, &surface, *location, position.as_logical());
+                        self.loupe_down(&seat, &output, slot, position.as_logical());
                     }
                     let known = (seat.clone(), position.as_logical());
                     self.common.client_touches.insert(event.slot(), known);
@@ -1729,10 +1739,16 @@ impl State {
 
                     std::mem::drop(shell);
 
+                    if self.multi_touch_motion(event.slot(), position) {
+                        return;
+                    }
                     if self.recents_motion(Some(event.slot()), position, event.time())
                         || self.edge_swipe_motion(event.slot(), position, event.time())
                         || self.divider_motion(position, Some(event.slot()))
                     {
+                        return;
+                    }
+                    if self.loupe_motion(event.slot(), position.as_logical()) {
                         return;
                     }
                     self.osk_finger_moved(position.as_logical());
@@ -1768,10 +1784,16 @@ impl State {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     std::mem::drop(shell);
                     self.common.touch_points = self.common.touch_points.saturating_sub(1);
+                    if self.multi_touch_up(event.slot(), event.time()) {
+                        return;
+                    }
                     if self.recents_up(Some(event.slot()), event.time())
                         || self.edge_swipe_up(event.slot(), event.time())
                         || self.divider_up(Some(event.slot()), false)
                     {
+                        return;
+                    }
+                    if self.loupe_up(event.slot()) {
                         return;
                     }
                     self.osk_finger_lifted();
@@ -1815,6 +1837,7 @@ impl State {
                     .cloned();
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
+                    self.multi_touch_frame(event.time());
                     let touch = seat.get_touch().unwrap();
                     touch.frame(self);
                 }
@@ -2850,7 +2873,12 @@ impl State {
                     && cosmic_modifiers_eq_smithay(&binding.modifiers, modifiers)
                 {
                     modifiers_queue.clear(backend_id);
-                    seat.supressed_keys().add(backend_id, &handle, None);
+                    let token = if volume_repeats(action) {
+                        self.repeat_volume(action, binding, backend_id, seat, serial, time)
+                    } else {
+                        None
+                    };
+                    seat.supressed_keys().add(backend_id, &handle, token);
                     return FilterResult::Intercept(Some((
                         Action::Shortcut(action.clone()),
                         binding.clone(),
@@ -2865,6 +2893,45 @@ impl State {
         }
         // keys are passed through to apps
         FilterResult::Forward
+    }
+
+    /// Repeat a volume key while it is held, faster and faster. The token is removed when the key is released.
+    fn repeat_volume(
+        &self,
+        action: &shortcuts::Action,
+        binding: &shortcuts::Binding,
+        backend_id: &InputBackendId,
+        seat: &Seat<Self>,
+        serial: Serial,
+        time: InputTime,
+    ) -> Option<RegistrationToken> {
+        let (action, binding) = (Action::Shortcut(action.clone()), binding.clone());
+        let (backend_id, seat) = (backend_id.clone(), seat.clone());
+        let start = Instant::now();
+        let mut step = 0;
+        self.common
+            .event_loop_handle
+            .insert_source(
+                Timer::from_duration(VOLUME_REPEAT_DELAY),
+                move |current, _, state| {
+                    let held = current.duration_since(start).as_millis();
+                    state.handle_action(
+                        action.clone(),
+                        &backend_id,
+                        &seat,
+                        serial,
+                        InputTime::from_millis(time.millis().overflowing_add(held as u32).0),
+                        binding.clone(),
+                        None,
+                    );
+                    step += 1;
+                    match volume_repeat_interval(step) {
+                        Some(interval) => calloop::timer::TimeoutAction::ToDuration(interval),
+                        None => calloop::timer::TimeoutAction::Drop,
+                    }
+                },
+            )
+            .ok()
     }
 
     fn keyboard_swap(
@@ -3460,5 +3527,50 @@ pub fn update_output_image_copy_cursor_position(
             session.set_cursor_hotspot(cursor_geometry.hotspot);
             session.set_cursor_pos(Some(cursor_geometry.geometry.loc));
         }
+    }
+}
+
+const VOLUME_REPEAT_DELAY: Duration = Duration::from_millis(400);
+
+fn volume_repeats(action: &shortcuts::Action) -> bool {
+    matches!(
+        action,
+        shortcuts::Action::System(
+            shortcuts::action::System::VolumeRaise | shortcuts::action::System::VolumeLower
+        )
+    )
+}
+
+/// Time until the next repeat of a held volume key: 200 ms at first, a seventh less every time, 60 ms at the least.
+/// Ends after more steps than the whole range has, in case a release is never seen.
+fn volume_repeat_interval(step: u32) -> Option<Duration> {
+    const MOST: u32 = 160;
+    if step > MOST {
+        return None;
+    }
+    let ms = (1..step).fold(200, |ms: u64, _| ms * 6 / 7);
+    Some(Duration::from_millis(ms.max(60)))
+}
+
+#[cfg(test)]
+mod volume_repeat_tests {
+    use super::*;
+
+    #[test]
+    fn gets_faster_and_ends() {
+        let ms = |step| volume_repeat_interval(step).unwrap().as_millis();
+        assert_eq!(ms(1), 200);
+        assert!((1..160).all(|step| ms(step + 1) <= ms(step)));
+        assert_eq!(ms(160), 60);
+        assert_eq!(volume_repeat_interval(161), None);
+    }
+
+    #[test]
+    fn only_volume_repeats() {
+        use shortcuts::action::System;
+        assert!(volume_repeats(&shortcuts::Action::System(System::VolumeRaise)));
+        assert!(volume_repeats(&shortcuts::Action::System(System::VolumeLower)));
+        assert!(!volume_repeats(&shortcuts::Action::System(System::Mute)));
+        assert!(!volume_repeats(&shortcuts::Action::System(System::PowerOff)));
     }
 }

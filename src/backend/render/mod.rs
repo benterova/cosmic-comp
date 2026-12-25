@@ -35,6 +35,7 @@ use crate::{
         grabs::{SeatMenuGrabState, SeatMoveGrabState},
         layout::tiling::ANIMATION_DURATION,
         motion::{self, Look, Page, Place, Placement, Snapshot},
+        splash::Splash,
         tablet,
         zoom::ZoomState,
     },
@@ -58,7 +59,7 @@ use smithay::{
         allocator::Fourcc,
         drm::{DrmDeviceFd, DrmNode},
         renderer::{
-            Color32F, Offscreen, Texture, TextureFilter,
+            Color32F, ImportMem, Offscreen, Texture, TextureFilter,
             damage::{Error as RenderError, OutputDamageTracker, RenderOutputResult},
             element::{
                 Element, Id, Kind, NamespacedElement, RenderElement, WeakId,
@@ -76,6 +77,7 @@ use smithay::{
             glow::GlowRenderer,
             multigpu::{Error as MultiError, MultiFrame, MultiRenderer},
             sync::SyncPoint,
+            utils::import_surface_tree,
         },
     },
     desktop::{layer_map_for_output, utils::bbox_from_surface_tree},
@@ -84,7 +86,9 @@ use smithay::{
     utils::{
         IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Scale, Size, Time, Transform,
     },
-    wayland::{compositor::with_states, dmabuf::get_dmabuf, session_lock::LockSurface},
+    wayland::{
+        compositor::with_states, dmabuf::get_dmabuf, seat::WaylandFocus, session_lock::LockSurface,
+    },
 };
 
 #[cfg(feature = "debug")]
@@ -94,6 +98,7 @@ pub mod animations;
 pub mod cursor;
 pub mod element;
 pub mod gesture_bar;
+pub mod loupe;
 pub mod shadow;
 pub mod wayland;
 use self::element::{AsGlowRenderer, CosmicElement};
@@ -853,12 +858,31 @@ where
         }
     }
 
+    // Those that got a new size while nobody saw them, see [`State::refresh_sight`]
+    for window in (shell.workspaces.spaces_for_output(output))
+        .flat_map(|workspace| workspace.mapped())
+        .map(|mapped| mapped.active_window())
+        .filter(|window| window.take_import())
+    {
+        if let Some(surface) = window.wl_surface()
+            && let Err(err) = import_surface_tree(renderer, &surface)
+        {
+            tracing::debug!(?err, "Failed to import a window with a new size");
+        }
+    }
+
     let frame_time = Instant::now();
     let app = shell
         .motion
         .app_placement(output, frame_time)
         .unwrap_or(Placement::REST);
     if let Some(recents) = shell.motion.recents_on(output) {
+        // Nothing else needs the content of a hidden window.
+        for surface in recents.waiting().filter_map(|window| window.wl_surface()) {
+            if let Err(err) = import_surface_tree(renderer, &surface) {
+                tracing::debug!(?err, "Failed to import a window for the overview");
+            }
+        }
         for (label, center, alpha) in recents.labels(frame_time) {
             label.push_render_elements(renderer, center, scale, alpha, &mut |elem| {
                 elements.push(CosmicElement::Zoom(elem))
@@ -880,7 +904,12 @@ where
             elements.push(CosmicElement::Zoom(elem))
         });
     }
-    if tablet::motion() {
+    if let Some(loupe) = shell.loupe.as_ref() {
+        loupe.push_render_elements(renderer, output, &theme, frame_time, &mut |elem| {
+            elements.push(elem)
+        });
+    }
+    if tablet::effects() {
         motion::register_renderer(renderer);
         shell.motion.frame(frame_time);
     }
@@ -953,21 +982,23 @@ where
                     .map(|id| id.namespace_for_workspace(workspace_idx))
                     .unwrap_or(workspace_idx);
 
+                let place_on_output = location.to_local(output).as_logical();
+                let (away, visible) =
+                    motion::popup_placement(popup.wl_surface(), place_on_output.to_f64());
+                let away = Point::<f64, Logical>::new(0.0, away);
+                let away_physical: Point<i32, Physical> = away.to_physical_precise_round(scale);
+
                 push_render_elements_from_surface_tree(
                     renderer,
                     popup.wl_surface(),
-                    location
-                        .to_local(output)
-                        .as_logical()
-                        .to_physical_precise_round(scale)
-                        + offset,
+                    place_on_output.to_physical_precise_round(scale) + offset + away_physical,
                     {
                         let mut geometry = geometry.to_local(output).as_logical().to_f64();
-                        geometry.loc += placement.offset;
+                        geometry.loc += placement.offset + away;
                         geometry
                     },
                     Scale::from(scale),
-                    placement.alpha,
+                    placement.alpha * visible,
                     false,
                     radii,
                     None,
@@ -1233,7 +1264,19 @@ where
                     .then(|| overview_dim(renderer, output, dim as f32))
                     .and_then(|elem| place(elem.into(), &Placement::REST))
                     .map(Into::into);
+                // Below the window that covers it, and above the home screen
+                let mut splash = Vec::new();
+                if workspace.handle == current.0
+                    && let Some(card) = shell.motion.splash_on(output)
+                {
+                    let back = theme.cosmic().background(false).base;
+                    let color = [back.red, back.green, back.blue];
+                    splash_elements(renderer, card, color, scale, frame_time, &mut |elem, at| {
+                        splash.extend(place_moved(elem, at).map(CosmicElement::Workspace))
+                    });
+                }
                 if shell.hides_windows(output) {
+                    elements.extend(splash);
                     elements.extend(dim);
                     return ControlFlow::Continue(());
                 }
@@ -1295,6 +1338,7 @@ where
                     },
                 );
                 elements.extend(behind);
+                elements.extend(splash);
                 elements.extend(dim);
             }
         };
@@ -1327,6 +1371,41 @@ fn overview_dim<R: AsGlowRenderer>(
     )
 }
 
+/// The card of an application that starts, front to back
+fn splash_elements<R>(
+    renderer: &mut R,
+    splash: &Splash,
+    color: [f32; 3],
+    scale: f64,
+    now: Instant,
+    push: &mut dyn FnMut(WorkspaceRenderElement<R>, &Placement),
+) where
+    R: AsGlowRenderer + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let card = splash.placement(now);
+    let (center, icon_scale, alpha) = splash.icon_placement(now);
+    let at_icon = Placement {
+        offset: Point::default(),
+        center,
+        scale: icon_scale,
+        alpha,
+    };
+    (splash.icon).push_render_elements(renderer, center, scale, alpha, &mut |elem| {
+        push(CosmicMappedRenderElement::Window(elem.into()).into(), &at_icon)
+    });
+    let back = BackdropShader::element(
+        renderer,
+        splash.id.clone(),
+        splash.geometry.to_i32_round().as_local(),
+        (splash.radius(now) / card.scale) as f32,
+        card.alpha,
+        color,
+    );
+    push(back.into(), &card);
+}
+
 /// The last frame of an application, without what moves it
 fn page_elements<R>(
     renderer: &R,
@@ -1344,44 +1423,49 @@ fn page_elements<R>(
     let alpha = look.placement.alpha;
     // It is made smaller together with the application.
     let radius = look.radius / look.placement.scale;
-    for (snapshot, location) in &page.dialogs {
-        for elem in snapshot.elements(renderer, *location, scale, alpha) {
+    // One on the way into its icon is hardly larger than its corners.
+    let radius = radius.min(page.geometry.size.w.min(page.geometry.size.h) / 2.0);
+    for (snapshot, location, owner) in &page.dialogs {
+        let location = *location + look.aside + Point::new(0.0, look.lifts[*owner]);
+        for elem in snapshot.elements(renderer, location, scale, alpha) {
             push(elem.into());
         }
     }
     let mut behind = None;
     if let Some(divider) = page.divider() {
+        // There is nothing to divide when one of them goes away.
+        let apart = (look.lifts[0] - look.lifts[1]).abs() * look.placement.scale;
+        let alpha = alpha * (1.0 - apart / 60.0).max(0.0) as f32;
         let [handle, back] = bar.divider(renderer, divider, page.geometry, Some(&page.ids), alpha);
         push(handle.into());
         behind = Some(back);
     }
-    let is_pair = page.pictures.len() > 1;
-    for picture in &page.pictures {
-        let geometry = picture.geometry;
+    let is_cut = page.pictures.len() > 1 || look.crop.is_some();
+    let mut pictures = page.pictures.iter().zip(look.lifts).collect::<Vec<_>>();
+    // The one that is moved up is above the other one.
+    pictures.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    for (picture, lift) in pictures {
+        let mut geometry = look.crop.unwrap_or(picture.geometry);
+        geometry.loc.y += lift;
+        let location = picture.location + (geometry.loc - picture.geometry.loc);
         if geometry.size.w < 1.0 || geometry.size.h < 1.0 {
             continue;
         }
         if let Some(snapshot) = &picture.snapshot {
             // Two of them may still have another size, so they are cut.
-            if radius < 0.5 && !is_pair {
-                for elem in snapshot.elements(renderer, picture.location, scale, alpha) {
+            if radius < 0.5 && !is_cut {
+                for elem in snapshot.elements(renderer, location, scale, alpha) {
                     push(elem.into());
                 }
             } else {
-                let elements = snapshot.rounded_elements(
-                    renderer,
-                    picture.location,
-                    scale,
-                    alpha,
-                    geometry,
-                    radius,
-                );
+                let elements =
+                    snapshot.rounded_elements(renderer, location, scale, alpha, geometry, radius);
                 for elem in elements {
                     push(elem.into());
                 }
             }
         }
-        if picture.snapshot.is_none() || is_pair {
+        if picture.snapshot.is_none() || is_cut {
             push(
                 BackdropShader::element(
                     renderer,

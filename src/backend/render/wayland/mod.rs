@@ -135,7 +135,7 @@ pub fn push_render_elements_from_surface_tree<R>(
             }
 
             if let Ok(Some(mut elem)) = blur {
-                if tablet::motion() {
+                if tablet::effects() {
                     elem = elem.with_alpha(alpha);
                 }
                 if let Some(push_below) = push_below.as_mut()

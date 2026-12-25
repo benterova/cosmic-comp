@@ -14,9 +14,11 @@ impl TextInputActivation for State {
 
     fn updated(&mut self) {
         self.osk_field_updated();
+        self.loupe_field_updated();
     }
 
     fn deactivated(&mut self) {
         self.osk_field_left();
+        self.loupe_stop();
     }
 }

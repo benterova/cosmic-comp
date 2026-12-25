@@ -154,7 +154,7 @@ struct Field<C, S> {
 
 /// What of the touched surface belongs to a field
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lines {
+pub(super) enum Lines {
     One,
     /// The one of the cursor and all below it
     Several,
@@ -628,15 +628,24 @@ fn origin_of_root(
     at
 }
 
-/// The shadow above a window
-fn geometry_top(toplevel: &WlSurface) -> i32 {
+/// The shadow above and beside a window
+fn geometry_offset(toplevel: &WlSurface) -> Point<i32, Logical> {
     with_states(toplevel, |states| {
         let mut state = states.cached_state.get::<SurfaceCachedState>();
         state
             .current()
             .geometry
-            .map_or(0, |geometry| geometry.loc.y)
+            .map_or(Point::default(), |geometry| geometry.loc)
     })
+}
+
+/// How the active field looks to what moves the cursor in it
+pub(super) struct FieldPlace {
+    pub lines: Lines,
+    /// Where the client may have measured the cursor from, in the coordinates of the output
+    pub origins: Vec<Point<f64, Logical>>,
+    /// The surface with everything that belongs to the window of the field, and where it starts
+    pub root: (WlSurface, Point<f64, Logical>),
 }
 
 /// The surface that was touched last, and where it starts
@@ -804,46 +813,66 @@ impl State {
         let Some(focus) = text_input.focus() else {
             return;
         };
-        let touched = TOUCHED.lock().unwrap().clone();
-        let cursor = match touched.filter(|(surface, _)| surface.is_alive()) {
-            None => Cursor::Unknown,
-            Some((surface, location)) => match origin_of(&focus, &surface, location) {
-                None => Cursor::Elsewhere,
-                Some(origin) => {
-                    let (root, window) = origin_of_root(&surface, location);
-                    let mut origins = vec![origin.y, window.y];
-                    // GTK 4 measures from the window, also in its popovers.
-                    if let Some(popup) = self.common.popups.find_popup(&root)
-                        && let Ok(toplevel) = find_popup_root_surface(&popup)
-                    {
-                        let popup_at = window.y + f64::from(popup.geometry().loc.y);
-                        let offset = get_popup_toplevel_coords(&popup) + popup.location();
-                        let offset = offset.y + geometry_top(&toplevel);
-                        origins.push(popup_at - f64::from(offset));
-                    }
-                    origins.dedup();
-                    text_input
-                        .cursor_rectangle()
-                        // Clients say this if they do not know.
-                        .filter(|cursor| *cursor != Rectangle::default())
-                        .map_or(Cursor::Unknown, |cursor| {
-                            let line = |origin| {
-                                let top = origin + f64::from(cursor.loc.y);
-                                (top, top + f64::from(cursor.size.h.max(LINE_HEIGHT)))
-                            };
-                            let lines = origins.into_iter().map(line).collect();
-                            // Chromium and GTK have a cursor without a width. Qt has one with a width, and does not leave a
-                            // field when it goes to the next.
-                            if cursor.size.w == 0 && cursor.size.h > 0 {
-                                Cursor::OwnLines(lines)
-                            } else {
-                                Cursor::Lines(lines)
-                            }
-                        })
-                }
-            },
+        let cursor = match self.osk_origins(&focus) {
+            Err(cursor) => cursor,
+            Ok(origins) => {
+                text_input
+                    .cursor_rectangle()
+                    // Clients say this if they do not know.
+                    .filter(|cursor| *cursor != Rectangle::default())
+                    .map_or(Cursor::Unknown, |cursor| {
+                        let line = |origin: Point<f64, Logical>| {
+                            let top = origin.y + f64::from(cursor.loc.y);
+                            (top, top + f64::from(cursor.size.h.max(LINE_HEIGHT)))
+                        };
+                        let lines = origins.into_iter().map(line).collect();
+                        // Chromium and GTK have a cursor without a width. Qt has one with a width, and does not leave a
+                        // field when it goes to the next.
+                        if cursor.size.w == 0 && cursor.size.h > 0 {
+                            Cursor::OwnLines(lines)
+                        } else {
+                            Cursor::Lines(lines)
+                        }
+                    })
+            }
         };
         POLICY.lock().unwrap().field_moved(cursor);
+    }
+
+    /// Where the client of the touched surface may measure the cursor of `focus` from
+    fn osk_origins(&self, focus: &WlSurface) -> Result<Vec<Point<f64, Logical>>, Cursor> {
+        let touched = TOUCHED.lock().unwrap().clone();
+        let Some((surface, location)) = touched.filter(|(surface, _)| surface.is_alive()) else {
+            return Err(Cursor::Unknown);
+        };
+        let origin = origin_of(focus, &surface, location).ok_or(Cursor::Elsewhere)?;
+        let (root, window) = origin_of_root(&surface, location);
+        let mut origins = vec![origin, window];
+        // GTK 4 measures from the window, also in its popovers.
+        if let Some(popup) = self.common.popups.find_popup(&root)
+            && let Ok(toplevel) = find_popup_root_surface(&popup)
+        {
+            let popup_at = window + popup.geometry().loc.to_f64();
+            let offset = get_popup_toplevel_coords(&popup) + popup.location();
+            let offset = offset + geometry_offset(&toplevel);
+            origins.push(popup_at - offset.to_f64());
+        }
+        origins.dedup();
+        Ok(origins)
+    }
+
+    /// The active field, if the surface that was touched last belongs to its client
+    pub(super) fn osk_field_place(&self, seat: &Seat<State>) -> Option<FieldPlace> {
+        let focus = seat.text_input().focus()?;
+        let origins = self.osk_origins(&focus).ok()?;
+        let (surface, location) = TOUCHED.lock().unwrap().clone()?;
+        let policy = POLICY.lock().unwrap();
+        let field = policy.field.as_ref()?;
+        (surface.client()?.id() == field.client).then(|| FieldPlace {
+            lines: field.lines,
+            origins,
+            root: origin_of_root(&surface, location),
+        })
     }
 
     /// The keyboard was put on the screen.

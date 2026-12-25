@@ -283,7 +283,8 @@ impl ManagementWindow for CosmicSurface {
     }
 }
 
-pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<i32, Local> {
+/// Where a client shows `window` on this output, if one does: the dock or the home screen.
+pub fn icon_rectangle(output: &Output, window: &CosmicSurface) -> Option<Rectangle<i32, Local>> {
     toplevel_rectangle_for(window)
         .find_map(|(surface, relative)| {
             let map = layer_map_for_output(output);
@@ -297,17 +298,20 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
                     )
                 })
         })
-        .unwrap_or_else(|| {
-            let output_size = output.geometry().size;
-            Rectangle::new(
-                Point::from((
-                    (output_size.w / 2) - 100,
-                    output_size.h - (output_size.h / 3) - 50,
-                )),
-                Size::from((200, 100)),
-            )
-        })
-        .as_local()
+        .map(RectExt::as_local)
+}
+
+pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<i32, Local> {
+    icon_rectangle(output, window).unwrap_or_else(|| {
+        let output_size = output.geometry().size;
+        Rectangle::new(
+            Point::from((
+                (output_size.w / 2) - 100,
+                output_size.h - (output_size.h / 3) - 50,
+            )),
+            Size::from((200, 100)),
+        )
+    })
 }
 
 delegate_toplevel_management!(State);

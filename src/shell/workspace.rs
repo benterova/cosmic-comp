@@ -28,7 +28,8 @@ use cosmic::theme::CosmicTheme;
 use cosmic_protocols::workspace::v2::server::zcosmic_workspace_handle_v2::TilingState;
 use id_tree::Tree;
 use indexmap::IndexSet;
-use keyframe::{ease, functions::EaseInOutCubic};
+use crate::shell::motion::Settle;
+use keyframe::ease;
 use smallvec::SmallVec;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::element::{Kind, NamespacedElement};
@@ -1490,7 +1491,8 @@ impl Workspace {
                 .collect::<Vec<_>>()
                 .into_iter()
             {
-                if window.is_maximized(false) {
+                // It may not have confirmed that yet, and would end up at the place of its tile.
+                if window.is_maximized(true) {
                     self.unmaximize_request(&window);
                     maximized_windows.push((window.clone(), ManagedLayer::Floating));
                 }
@@ -1723,13 +1725,13 @@ impl Workspace {
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
-                                EaseInOutCubic,
+                                Settle,
                                 EaseRectangle(*previous_geo),
                                 EaseRectangle(fullscreen_geo),
                                 duration,
                             )
                             .0,
-                            ease(EaseInOutCubic, 0.0, 1.0, duration),
+                            ease(Settle, 0.0, 1.0, duration),
                         )
                     }
                     (_, Some(ended)) => {
@@ -1737,13 +1739,13 @@ impl Workspace {
                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                         (
                             ease(
-                                EaseInOutCubic,
+                                Settle,
                                 EaseRectangle(fullscreen_geo),
                                 EaseRectangle(*previous_geo),
                                 duration,
                             )
                             .0,
-                            ease(EaseInOutCubic, 1.0, 0.0, duration),
+                            ease(Settle, 1.0, 0.0, duration),
                         )
                     }
                     (None, None) => (fullscreen_geo, 1.0),
@@ -1956,13 +1958,13 @@ impl Workspace {
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
-                            EaseInOutCubic,
+                            Settle,
                             EaseRectangle(*previous_geo),
                             EaseRectangle(fullscreen_geo),
                             duration,
                         )
                         .0,
-                        ease(EaseInOutCubic, 0.0, 1.0, duration),
+                        ease(Settle, 0.0, 1.0, duration),
                     )
                 }
                 (_, Some(ended)) => {
@@ -1970,13 +1972,13 @@ impl Workspace {
                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
                     (
                         ease(
-                            EaseInOutCubic,
+                            Settle,
                             EaseRectangle(fullscreen_geo),
                             EaseRectangle(*previous_geo),
                             duration,
                         )
                         .0,
-                        ease(EaseInOutCubic, 1.0, 0.0, duration),
+                        ease(Settle, 1.0, 0.0, duration),
                     )
                 }
                 (None, None) => (fullscreen_geo, 1.0),

@@ -40,9 +40,10 @@ use crate::{
 use cosmic_comp_config::AppearanceConfig;
 use cosmic_settings_config::shortcuts::action::{FocusDirection, ResizeDirection};
 use id_tree::{InsertBehavior, MoveBehavior, Node, NodeId, NodeIdError, RemoveBehavior, Tree};
+use crate::shell::motion::Settle;
 use keyframe::{
     ease,
-    functions::{EaseInOutCubic, Linear},
+    functions::Linear,
 };
 use smallvec::SmallVec;
 use smithay::{
@@ -2083,13 +2084,16 @@ impl TilingLayout {
     pub fn update_orientation(&mut self, new_orientation: Option<Orientation>, seat: &Seat<State>) {
         let gaps = self.gaps();
 
-        let Some(target) = seat.get_keyboard().unwrap().current_focus() else {
-            return;
-        };
-
         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
-        if let Some((last_active, _)) = TilingLayout::currently_focused_node(&tree, target)
-            && let Some(group) = tree.get(&last_active).unwrap().parent().cloned()
+        let group = if self.split_screen {
+            // The only one. The focus may be on the home screen or on another application.
+            tree.root_node_id().cloned()
+        } else {
+            (seat.get_keyboard().unwrap().current_focus())
+                .and_then(|target| TilingLayout::currently_focused_node(&tree, target))
+                .and_then(|(last_active, _)| tree.get(&last_active).unwrap().parent().cloned())
+        };
+        if let Some(group) = group
             && let &mut Data::Group {
                 ref mut orientation,
                 ref mut sizes,
@@ -3947,7 +3951,7 @@ impl TilingLayout {
                 let percentage = since / total;
                 debug_assert!(!percentage.is_nan());
                 debug_assert!(!percentage.is_infinite());
-                ease(EaseInOutCubic, 0.0, 1.0, percentage)
+                ease(Settle, 0.0, 1.0, percentage)
             }
         } else {
             1.0
@@ -4106,7 +4110,7 @@ impl TilingLayout {
         let percentage = if let Some(animation_start) = self.queue.animation_start {
             let percentage = Instant::now().duration_since(animation_start).as_millis() as f32
                 / duration.as_millis() as f32;
-            ease(EaseInOutCubic, 0.0, 1.0, percentage)
+            ease(Settle, 0.0, 1.0, percentage)
         } else {
             1.0
         };
@@ -5095,7 +5099,7 @@ fn render_old_tree(
                 if let Some(minimize_geo) = minimize_geo {
                     scaled_geo = Some(
                         ease(
-                            EaseInOutCubic,
+                            Settle,
                             EaseRectangle(*original_geo),
                             EaseRectangle(*minimize_geo),
                             percentage,
@@ -5779,7 +5783,7 @@ fn render_new_tree(
                 (
                     if was_minimized {
                         ease(
-                            EaseInOutCubic,
+                            Settle,
                             EaseRectangle(old_geo),
                             EaseRectangle(new_geo),
                             percentage,

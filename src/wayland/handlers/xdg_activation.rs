@@ -31,6 +31,8 @@ impl XdgActivationHandler for State {
     }
 
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        self.show_splash(&data);
+
         // Privileged clients always get valid tokens
         if data
             .client_id

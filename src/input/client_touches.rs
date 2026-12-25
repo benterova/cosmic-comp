@@ -22,9 +22,11 @@ impl State {
     /// follows one ends, and clients are told that their touches are cancelled.
     pub fn forget_touches(&mut self) {
         self.common.touch_points = 0;
+        self.multi_touch_forget();
         self.recents_cancel();
         self.divider_cancel();
         self.edge_swipe_cancel();
+        self.loupe_drop();
         self.cancel_client_touches();
     }
 

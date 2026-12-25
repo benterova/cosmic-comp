@@ -1035,6 +1035,15 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                     }
                 }
             }
+            "tablet_text_magnifier" => {
+                let new = get_config::<bool>(&config, "tablet_text_magnifier");
+                state.common.config.cosmic_conf.tablet_text_magnifier = new;
+                state.loupe_stop();
+            }
+            "tablet_multitouch_gestures" => {
+                let new = get_config::<bool>(&config, "tablet_multitouch_gestures");
+                state.common.config.cosmic_conf.tablet_multitouch_gestures = new;
+            }
             "cursor_size" => {
                 let new = get_config::<Option<u32>>(&config, "cursor_size");
                 if new != state.common.config.cosmic_conf.cursor_size {

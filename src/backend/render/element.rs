@@ -476,6 +476,8 @@ impl AsGlowRenderer for GlMultiRenderer<'_> {
 pub struct DamageElement {
     id: Id,
     geometry: Rectangle<i32, Logical>,
+    /// Damage everything only when this changes, instead of always
+    commit: Option<CommitCounter>,
 }
 
 impl DamageElement {
@@ -483,6 +485,16 @@ impl DamageElement {
         DamageElement {
             id: Id::new(),
             geometry,
+            commit: None,
+        }
+    }
+
+    /// Damages its area when `commit` is not the one of the last frame.
+    pub fn tracked(id: Id, geometry: Rectangle<i32, Logical>, commit: CommitCounter) -> Self {
+        DamageElement {
+            id,
+            geometry,
+            commit: Some(commit),
         }
     }
 }
@@ -493,7 +505,7 @@ impl Element for DamageElement {
     }
 
     fn current_commit(&self) -> CommitCounter {
-        CommitCounter::default()
+        self.commit.unwrap_or_default()
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
@@ -507,8 +519,11 @@ impl Element for DamageElement {
     fn damage_since(
         &self,
         scale: Scale<f64>,
-        _commit: Option<CommitCounter>,
+        commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
+        if self.commit.is_some() && commit == self.commit {
+            return DamageSet::default();
+        }
         DamageSet::from_slice(&[Rectangle::from_size(self.geometry(scale).size)])
     }
 }

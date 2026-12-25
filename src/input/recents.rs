@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 /// A finger has decided on a direction after this many pixels.
 const AXIS_DISTANCE: f64 = 8.0;
+/// A finger on the button that separates two applications may slip this far and still means it.
+const SLIP_DISTANCE: f64 = 32.0;
 /// A swipe up beside the cards goes home when it is this long (part of the output height) or this
 /// fast (pixels per second).
 const HOME_DISTANCE: f64 = 0.12;
@@ -62,7 +64,8 @@ pub struct RecentsTouch {
     start: Point<f64, Global>,
     last: Point<f64, Global>,
     hit: Hit,
-    /// The window of the card that was hit. Its index changes when another card goes.
+    /// The window of the card that was hit, or of the half of it. Its index changes when another
+    /// card goes.
     window: Option<CosmicSurface>,
     follows: Follows,
     /// Only for its speed
@@ -100,7 +103,18 @@ impl State {
                     evlh.clone(),
                     theme.clone(),
                 );
-                Some(Card::new(window, page, label))
+                let partner = shell.split_partner(&window).map(|partner| {
+                    let label = AppLabel::for_app(
+                        &partner.app_id(),
+                        partner.title(),
+                        output,
+                        evlh.clone(),
+                        theme.clone(),
+                    );
+                    (partner, label)
+                });
+                let waits = shell.awaits_full_size(&window);
+                Some(Card::new(window, page, label, partner).awaiting(waits))
             })
             .collect::<Vec<_>>();
         let current = current.and_then(|c| cards.iter().position(|card| card.window == c));
@@ -108,6 +122,7 @@ impl State {
         let buttons = Buttons {
             clear_all: button(fl!("recents-clear-all")),
             split_screen: button(fl!("recents-split-screen")),
+            separate: button(fl!("recents-separate")),
             choose_second: button(fl!("recents-choose-second")),
         };
         let empty = EmptyText::no_apps(output, evlh, theme);
@@ -230,15 +245,16 @@ impl State {
             // One finger is enough, but no other one gets through to what is below.
             return true;
         }
-        let stopped = recents.is_scrolling(now);
         // Nothing is hit through the gesture bar, where a finger slides or goes up.
         let hit = if point.y >= geometry.size.h - BAR_HEIGHT as f64 {
             Hit::Bar
         } else {
             recents.hit(point, now)
         };
+        // The button stands for the card that is on its way to the middle.
+        let stopped = recents.is_scrolling(now) && hit != Hit::Separate;
         let window = match hit {
-            Hit::Card(idx) => recents.window(idx).cloned(),
+            Hit::Card(idx) => recents.window_at(idx, point, now).cloned(),
             _ => None,
         };
         if stopped {
@@ -258,6 +274,40 @@ impl State {
             speed: SwipeUp::new(position, time),
         });
         true
+    }
+
+    /// The same for several fingers, which mean all of the row wherever they are. `position` is
+    /// their middle. Returns `false` if the row is not open.
+    pub fn recents_fingers_down(
+        &mut self,
+        seat: &Seat<State>,
+        output: &Output,
+        position: Point<f64, Global>,
+        slot: TouchSlot,
+        time: InputTime,
+    ) -> bool {
+        if !self.common.shell.read().motion.has_open_recents(output) {
+            return false;
+        }
+        self.common.recents_touch = Some(RecentsTouch {
+            seat: seat.clone(),
+            output: output.clone(),
+            slot: Some(slot),
+            start: position,
+            last: position,
+            hit: Hit::Bar,
+            window: None,
+            follows: Follows::Nothing { stopped: false },
+            speed: SwipeUp::new(position, time),
+        });
+        true
+    }
+
+    /// One of several fingers is lifted.
+    pub fn recents_finger_lifted(&mut self, time: InputTime) {
+        if let Some(touch) = self.common.recents_touch.as_mut() {
+            touch.speed.finger_lifted(time);
+        }
     }
 
     /// Returns `true` if the motion belongs to the row.
@@ -282,7 +332,11 @@ impl State {
             return true;
         };
         let (dx, dy) = (position.x - touch.start.x, position.y - touch.start.y);
-        if matches!(touch.follows, Follows::Nothing { .. }) && dx.hypot(dy) >= AXIS_DISTANCE {
+        let decides = match touch.hit {
+            Hit::Separate => SLIP_DISTANCE,
+            _ => AXIS_DISTANCE,
+        };
+        if matches!(touch.follows, Follows::Nothing { .. }) && dx.hypot(dy) >= decides {
             touch.follows = match touch.hit {
                 _ if dx.abs() >= dy.abs() => Follows::Row(recents.hold(Instant::now())),
                 Hit::Card(_) => Follows::Card,
@@ -299,8 +353,8 @@ impl State {
             Follows::Nothing { .. } => return true,
             Follows::Row(start) => recents.scroll(start, dx),
             Follows::Card => {
-                if let Some(idx) = touch.window.as_ref().and_then(|w| recents.index_of(w)) {
-                    recents.lift(idx, dy);
+                if let Some(window) = &touch.window {
+                    recents.lift(window, dy);
                 }
             }
             Follows::All => recents.raise(dy),
@@ -332,6 +386,7 @@ impl State {
         let mut open = None;
         let mut pair = None;
         let mut goes_home = None;
+        let mut separates = false;
         match (touch.follows, touch.hit) {
             (Follows::Nothing { stopped: true }, _) => recents.release(0.0, now),
             (Follows::Nothing { .. }, Hit::Card(_)) => {
@@ -348,6 +403,7 @@ impl State {
                 recents.close_all(now);
             }
             (Follows::Nothing { .. }, Hit::SplitScreen) => recents.choose_second(now),
+            (Follows::Nothing { .. }, Hit::Separate) => separates = true,
             (Follows::Nothing { .. }, Hit::Bar) => {}
             // Beside the cards, or the text that says to choose one
             (Follows::Nothing { .. }, _) if recents.stop_choosing(now).is_some() => {}
@@ -356,8 +412,7 @@ impl State {
             (Follows::Row(_), _) => recents.release(sideways, now),
             (Follows::Card, _) => {
                 if let Some(window) = touch.window
-                    && let Some(idx) = recents.index_of(&window)
-                    && recents.drop(idx, upwards, now)
+                    && recents.drop(&window, upwards, now)
                 {
                     closing.push(window);
                 }
@@ -373,12 +428,10 @@ impl State {
             }
         }
         shell.motion.redraw();
-        // Two that share the output go together.
-        let partners = (closing.iter())
-            .filter_map(|window| shell.split_partner(window))
-            .collect::<Vec<_>>();
-        closing.extend(partners);
         drop(shell);
+        if separates {
+            self.separate_recents(&output);
+        }
         if let Some((first, second)) = &pair {
             self.split_screen(&seat, &output, [first, second]);
         }
@@ -408,8 +461,8 @@ impl State {
             match touch.follows {
                 Follows::Row(_) | Follows::Nothing { .. } => recents.release(0.0, now),
                 Follows::Card => {
-                    if let Some(idx) = touch.window.as_ref().and_then(|w| recents.index_of(w)) {
-                        recents.lower_card(idx, now);
+                    if let Some(window) = &touch.window {
+                        recents.lower_card(window, now);
                     }
                 }
                 Follows::All => recents.lower(0.0, now),
@@ -486,11 +539,27 @@ impl State {
             .filter(|window| window.alive() && shell.window_place(window).is_some())
             .cloned()
             .collect::<Vec<_>>();
+        let partners = (places.iter())
+            .filter_map(|window| Some((window.clone(), shell.split_partner(window)?)))
+            .collect::<Vec<_>>();
         let Some(recents) = shell.motion.open_recents(&output) else {
+            // An application that opens may still be about to fill the output.
+            let draws = shell.update_recents_pages(&output);
+            drop(shell);
+            if draws {
+                self.backend.schedule_render(&output);
+            }
             return;
         };
         let was_empty = recents.is_empty();
-        let changed = recents.update(|window| places.contains(window), Instant::now());
+        let changed = recents.update(
+            |window| places.contains(window),
+            |window| {
+                let pair = partners.iter().find(|(first, _)| first == window);
+                pair.map(|(_, second)| second.clone())
+            },
+            Instant::now(),
+        );
         let is_over = !was_empty && recents.is_empty();
         let waits = recents.has_gone_cards();
         let touched = (self.common.recents_touch.as_ref()).and_then(|touch| touch.window.as_ref());
@@ -498,6 +567,7 @@ impl State {
         if changed {
             shell.motion.redraw();
         }
+        let draws = shell.update_recents_pages(&output);
         let seat = shell.seats.last_active().clone();
         drop(shell);
         if changed {
@@ -508,6 +578,9 @@ impl State {
             {
                 self.recents_cancel();
             }
+            self.backend.schedule_render(&output);
+        }
+        if draws {
             self.backend.schedule_render(&output);
         }
         if waits {

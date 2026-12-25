@@ -11,14 +11,18 @@
 //! It gets both back before it comes into view: when a finger touches the edge from which it can
 //! bring the window back, or, in the row of applications, when it is next to the middle.
 
-use super::{CosmicSurface, Shell, grabs::SeatMoveGrabState, tablet};
+use super::{CosmicSurface, Shell, grabs::SeatMoveGrabState, motion::Snapshot, tablet};
 use crate::{
     input::edge_swipe::Edge,
     state::State,
     wayland::handlers::{image_copy_capture::SessionHolder, output_power::all_surfaces_off},
 };
 use calloop::timer::{TimeoutAction, Timer};
-use smithay::{output::Output, utils::IsAlive};
+use smithay::{
+    output::Output,
+    utils::{IsAlive, Logical, Size},
+    wayland::seat::WaylandFocus,
+};
 use std::{
     sync::{
         Mutex,
@@ -30,12 +34,24 @@ use std::{
 /// A window that is out of sight for a shorter time does not notice. Going back and forth between
 /// applications costs less this way, and motions and the home screen use its last frame.
 const DELAY: Duration = Duration::from_secs(1);
+/// How long a window that nobody sees may go on drawing when it got a new size. Otherwise its last
+/// frame would keep the old one, half of the screen for example, wherever it is shown.
+const RESIZE_TIME: Duration = Duration::from_secs(3);
+
+/// How often it is told to draw in that time
+const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+/// Whether a timer for that is set
+static LOOKS_AGAIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Sight {
     /// Since when nobody sees it
     hidden: Mutex<Option<Instant>>,
     suspended: AtomicBool,
+    /// The size it has not drawn with yet, and since when
+    owed: Mutex<Option<(Option<Size<i32, Logical>>, Instant)>>,
+    /// It has drawn with it, but no renderer has seen that.
+    imports: AtomicBool,
 }
 
 /// Whether any window has to be told when tablet mode ends
@@ -51,6 +67,21 @@ enum Change {
 }
 
 impl Sight {
+    /// Whether it still has time to draw with a new size. `size` is that size, or `None` if it has
+    /// drawn with it.
+    fn may_draw(&self, size: Option<Option<Size<i32, Logical>>>, now: Instant) -> bool {
+        let mut owed = self.owed.lock().unwrap();
+        let Some(size) = size else {
+            *owed = None;
+            return false;
+        };
+        let (_, since) = match *owed {
+            Some(owed) if owed.0 == size => owed,
+            _ => *owed.insert((size, now)),
+        };
+        now.saturating_duration_since(since) < RESIZE_TIME
+    }
+
     fn update(&self, is_seen: bool, now: Instant) -> Change {
         let mut hidden = self.hidden.lock().unwrap();
         if is_seen {
@@ -79,6 +110,19 @@ impl Sight {
 impl CosmicSurface {
     fn sight(&self) -> &Sight {
         self.0.user_data().get_or_insert_threadsafe(Sight::default)
+    }
+
+    /// Whether its last frame is from before it got the size it has now.
+    pub fn is_outdated(&self) -> bool {
+        self.owes_frame()
+            || (self.wl_surface()).is_some_and(|surface| Snapshot::is_outdated(&surface))
+    }
+
+    /// Whether the renderer has to look at its new content though it does not draw it. That is said
+    /// once.
+    pub fn take_import(&self) -> bool {
+        (self.0.user_data().get::<Sight>())
+            .is_some_and(|sight| sight.imports.swap(false, Ordering::Relaxed))
     }
 
     /// Whether nobody can see this window, so that it neither has to draw nor to be told when to.
@@ -154,6 +198,7 @@ impl State {
         near.extend(partners(&near));
 
         let mut is_new = false;
+        let mut late = Vec::new();
         for workspace in shell.workspaces.spaces() {
             let is_captured =
                 !workspace.sessions().is_empty() || !workspace.cursor_sessions().is_empty();
@@ -167,6 +212,16 @@ impl State {
                     || !window.sessions().is_empty()
                     || !window.cursor_sessions().is_empty()
                     || (!near.is_empty() && near.contains(&shell.main_window(&window)));
+                let is_seen = is_seen
+                    || !is_dark && {
+                        let is_late = window.is_outdated();
+                        let may_draw =
+                            (window.sight()).may_draw(is_late.then(|| window.pending_size()), now);
+                        if may_draw {
+                            late.push((window.clone(), workspace.output().clone()));
+                        }
+                        may_draw
+                    };
                 match window.sight().update(is_seen, now) {
                     Change::None => {}
                     Change::Hidden => is_new = true,
@@ -188,6 +243,28 @@ impl State {
             }
         }
         drop(shell);
+        // Nothing on screen changes for these, so nobody else tells them when to draw.
+        for (window, output) in &late {
+            if !window.owes_frame() {
+                window.sight().imports.store(true, Ordering::Relaxed);
+                self.backend.schedule_render(output);
+            }
+            let now = self.common.clock.now();
+            window.send_frame(output, now, Some(Duration::ZERO), |_, _| None);
+        }
+        if !late.is_empty() && !LOOKS_AGAIN.swap(true, Ordering::Relaxed) {
+            let timer = self.common.event_loop_handle.insert_source(
+                Timer::from_duration(FRAME_INTERVAL),
+                |_, _, state| {
+                    LOOKS_AGAIN.store(false, Ordering::Relaxed);
+                    state.refresh_sight();
+                    TimeoutAction::Drop
+                },
+            );
+            if timer.is_err() {
+                LOOKS_AGAIN.store(false, Ordering::Relaxed);
+            }
+        }
         if is_new {
             let _ = self.common.event_loop_handle.insert_source(
                 Timer::from_duration(DELAY + Duration::from_millis(20)),
@@ -203,6 +280,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draws_with_a_new_size_first() {
+        let sight = Sight::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (half, full) = (Some(Size::new(632, 780)), Some(Size::new(1280, 780)));
+        assert!(!sight.may_draw(None, at(0)));
+        assert!(sight.may_draw(Some(full), at(0)));
+        assert!(sight.may_draw(Some(full), at(2900)));
+        // It does not draw at all.
+        assert!(!sight.may_draw(Some(full), at(3000)));
+        assert!(!sight.may_draw(Some(full), at(60_000)));
+        // Another size, and this one it draws
+        assert!(sight.may_draw(Some(half), at(61_000)));
+        assert!(!sight.may_draw(None, at(61_100)));
+        assert!(sight.may_draw(Some(half), at(70_000)));
+    }
 
     #[test]
     fn suspends_late_and_resumes_at_once() {
