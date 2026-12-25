@@ -2,6 +2,7 @@
 
 use crate::{
     config::{Action, PrivateAction},
+    dbus::activation::Activation,
     input::InputBackendId,
     shell::{
         FocusResult, InvalidWorkspaceIndex, ModalBehavior, MoveResult, SeatExt, Trigger,
@@ -23,6 +24,7 @@ use smithay::{
     backend::input::InputTime,
     input::{Seat, pointer::MotionEvent},
     utils::{Point, Serial},
+    wayland::xdg_activation::XdgActivationToken,
 };
 #[cfg(not(feature = "debug"))]
 use tracing::info;
@@ -1078,6 +1080,17 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, command: String) {
+        let Some(activation) = Activation::of_command(&command) else {
+            self.spawn_program(command);
+            return;
+        };
+        let token = (activation.needs_token()).then(|| self.create_activation_token().to_string());
+        let dbus = &self.common.dbus_state;
+        dbus.activate(activation, token, command);
+    }
+
+    /// For something that opens on the workspace the user looks at
+    fn create_activation_token(&mut self) -> XdgActivationToken {
         let mut shell = self.common.shell.write();
 
         let (token, data) = self.common.xdg_activation_state.create_external_token(None);
@@ -1089,6 +1102,12 @@ impl State {
         std::mem::drop(shell);
         data.user_data
             .insert_if_missing(move || ActivationContext::Workspace(handle));
+        token
+    }
+
+    /// Run a command in a shell, whatever it is.
+    pub fn spawn_program(&mut self, command: String) {
+        let token = self.create_activation_token();
 
         let wayland_display = self.common.socket.clone();
         let display = self
