@@ -423,7 +423,7 @@ impl Snapshot {
     pub fn new(surface: &WlSurface) -> Option<Snapshot> {
         let renderers = RENDERERS.lock().unwrap().clone();
         let mut surfaces = Vec::new();
-        let mut complete = true;
+        let complete = Cell::new(true);
         let view = |states: &SurfaceData| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
             data.lock().unwrap().view()
@@ -460,7 +460,7 @@ impl Snapshot {
                     })
                     .collect::<Vec<_>>();
                 if textures.is_empty() {
-                    complete = false;
+                    complete.set(false);
                 } else {
                     surfaces.push(SnapshotSurface {
                         id: Id::new(),
@@ -472,9 +472,10 @@ impl Snapshot {
                     });
                 }
             },
-            |_, _, _| true,
+            // One that is missing is enough. This is asked before every commit of every subsurface.
+            |_, _, _| complete.get(),
         );
-        (complete && !surfaces.is_empty()).then_some(Snapshot(surfaces))
+        (complete.get() && !surfaces.is_empty()).then_some(Snapshot(surfaces))
     }
 
     /// Take the snapshot of a surface that is going away.
