@@ -95,7 +95,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map},
     mem,
     sync::{
-        Arc, RwLock,
+        Arc, LazyLock, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender},
     },
@@ -110,6 +110,11 @@ use super::{drm_helpers, render::gles::GbmGlowBackend};
 
 #[cfg(feature = "debug")]
 use smithay_egui::EguiState;
+
+/// To measure whether the overlay plane helps with a fullscreen window, such as a video in a
+/// subsurface. Without it only a window that is a single opaque buffer gets a plane.
+static FULLSCREEN_OVERLAY: LazyLock<bool> =
+    LazyLock::new(|| crate::utils::env::bool_var("COSMIC_FULLSCREEN_OVERLAY").unwrap_or(false));
 
 #[derive(Debug)]
 pub struct Surface {
@@ -1099,7 +1104,7 @@ impl SurfaceThreadState {
             }
         };
 
-        if has_active_fullscreen || animations_going {
+        if (has_active_fullscreen && !*FULLSCREEN_OVERLAY) || animations_going {
             // skip overlay plane assign if we have a fullscreen surface or dynamic contents to save on tests
             remove_frame_flags |= FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
         }
