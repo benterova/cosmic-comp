@@ -106,15 +106,59 @@ struct FrametimeData {
     last_commit: Option<Time<Monotonic>>,
     last_diffs: VecDeque<Duration>,
     estimation: Duration,
+    /// The surface is worth a plane of its own until then
+    candidate_until: Option<Time<Monotonic>>,
 }
 
 impl Default for FrametimeData {
     fn default() -> Self {
         FrametimeData {
             last_commit: None,
-            last_diffs: VecDeque::with_capacity(100),
+            last_diffs: VecDeque::with_capacity(Self::GAPS),
             estimation: Duration::MAX,
+            candidate_until: None,
         }
+    }
+}
+
+impl FrametimeData {
+    /// How many gaps between commits count
+    const GAPS: usize = 8;
+    /// Fewer say nothing about how fast a surface is
+    const MIN_GAPS: usize = 3;
+    /// A longer gap means that there was nothing to draw
+    const PAUSE: Duration = Duration::from_millis(100);
+    /// How long a fast surface keeps its plane and its buffer formats in a short pause
+    const KEEP_CANDIDATE: Duration = Duration::from_secs(1);
+    const _20_FPS: Duration = Duration::from_nanos(1_000_000_000 / 20);
+
+    fn commit(&mut self, now: Time<Monotonic>) {
+        if let Some(last) = self.last_commit.replace(now) {
+            let diff = Time::elapsed(&last, now);
+            if diff > Self::PAUSE {
+                // What was before the pause must not slow down the estimation after it.
+                self.last_diffs.clear();
+                self.estimation = Duration::MAX;
+                return;
+            }
+            if self.last_diffs.len() == Self::GAPS {
+                self.last_diffs.pop_front();
+            }
+            self.last_diffs.push_back(diff);
+            if self.last_diffs.len() >= Self::MIN_GAPS {
+                self.estimation =
+                    self.last_diffs.iter().sum::<Duration>() / (self.last_diffs.len() as u32);
+                if self.estimation <= Self::_20_FPS {
+                    self.candidate_until =
+                        Some((Duration::from(now) + Self::KEEP_CANDIDATE).into());
+                }
+            }
+        }
+    }
+
+    fn is_candidate(&self, now: Time<Monotonic>) -> bool {
+        // Every commit of a fast surface moves this, so there is no need to look at the estimation.
+        self.candidate_until.is_some_and(|until| now < until)
     }
 }
 
@@ -157,10 +201,13 @@ pub fn recursive_frame_time_estimation(
 }
 
 pub fn frame_time_filter_fn(states: &SurfaceData) -> Kind {
-    let clock = Clock::<Monotonic>::new();
-    const _20_FPS: Duration = Duration::from_nanos(1_000_000_000 / 20);
+    let now = Clock::<Monotonic>::new().now();
+    let is_candidate = states
+        .data_map
+        .get::<Mutex<FrametimeData>>()
+        .is_some_and(|data| data.lock().unwrap().is_candidate(now));
 
-    if frame_time_estimation(&clock, states).is_some_and(|dur| dur <= _20_FPS) {
+    if is_candidate {
         Kind::ScanoutCandidate
     } else {
         Kind::Unspecified
@@ -250,24 +297,12 @@ impl CompositorHandler for State {
         add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             let now = state.common.clock.now();
             with_states(surface, |states| {
-                let mut data = states
+                states
                     .data_map
                     .get_or_insert_threadsafe::<Mutex<FrametimeData>, _>(Default::default)
                     .lock()
-                    .unwrap();
-                if let Some(ref last) = data.last_commit {
-                    let diff = Time::elapsed(last, now);
-                    data.last_diffs.push_back(diff);
-                    if data.last_diffs.len() > 100 {
-                        data.last_diffs.pop_front();
-                    }
-                    data.estimation = data
-                        .last_diffs
-                        .iter()
-                        .fold(Duration::ZERO, |acc, new| acc.saturating_add(*new))
-                        / (data.last_diffs.len() as u32);
-                }
-                data.last_commit = Some(now);
+                    .unwrap()
+                    .commit(now);
             });
         });
     }
@@ -456,5 +491,64 @@ impl State {
         };
 
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(ms: u64) -> Time<Monotonic> {
+        Duration::from_millis(ms).into()
+    }
+
+    /// Commit `count` times, `gap` ms apart, and return the time of the last commit.
+    fn commits(data: &mut FrametimeData, start: u64, gap: u64, count: u64) -> u64 {
+        for idx in 0..count {
+            data.commit(at(start + idx * gap));
+        }
+        start + (count - 1) * gap
+    }
+
+    #[test]
+    fn candidate_after_a_few_frames() {
+        let mut data = FrametimeData::default();
+        commits(&mut data, 0, 11, 3);
+        assert!(!data.is_candidate(at(22)));
+        data.commit(at(33));
+        assert!(data.is_candidate(at(33)));
+        assert_eq!(data.estimation, Duration::from_millis(11));
+    }
+
+    #[test]
+    fn short_pause_keeps_the_plane() {
+        let mut data = FrametimeData::default();
+        let last = commits(&mut data, 0, 11, 10);
+        assert!(data.is_candidate(at(last + 900)));
+        data.commit(at(last + 900));
+        assert!(data.is_candidate(at(last + 950)));
+        // The commit after the pause does not extend it.
+        assert!(!data.is_candidate(at(last + 1000)));
+    }
+
+    #[test]
+    fn long_pause_is_forgotten_after_a_few_frames() {
+        let mut data = FrametimeData::default();
+        let last = commits(&mut data, 0, 11, 200);
+        let start = last + 10_000;
+        data.commit(at(start));
+        assert!(!data.is_candidate(at(start)));
+        assert_eq!(data.estimation, Duration::MAX);
+        commits(&mut data, start + 11, 11, 3);
+        assert!(data.is_candidate(at(start + 33)));
+    }
+
+    #[test]
+    fn slow_surface_is_no_candidate() {
+        for gap in [60, 100, 500] {
+            let mut data = FrametimeData::default();
+            let last = commits(&mut data, 0, gap, 50);
+            assert!(!data.is_candidate(at(last)), "{gap} ms");
+        }
     }
 }
