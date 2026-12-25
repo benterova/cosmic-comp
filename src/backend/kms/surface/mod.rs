@@ -630,7 +630,10 @@ fn surface_thread(
             }
             Event::Msg(ThreadCommand::DpmsOff) => {
                 if let Some(compositor) = state.compositor.as_mut() {
-                    if let Err(err) = compositor.with_compositor(|c| c.clear()) {
+                    // Nothing is drawn while the screen is off, so its buffers are only in the way.
+                    let cleared =
+                        compositor.with_compositor(|c| c.clear().map(|_| c.reset_buffers()));
+                    if let Err(err) = &cleared {
                         error!("Failed to set DPMS off: {:?}", err);
                     }
                     match std::mem::replace(&mut state.state, QueueState::Idle) {
@@ -650,6 +653,9 @@ fn surface_thread(
                             state.loop_handle.remove(queued_render);
                         }
                     };
+                    if cleared.is_ok() {
+                        state.free_textures();
+                    }
                 }
             }
             Event::Msg(ThreadCommand::AllowFrameFlags(flag, mut flags)) => {
@@ -747,6 +753,14 @@ impl SurfaceThreadState {
         self.api.as_mut().add_node(node, gbm, renderer);
 
         Ok(())
+    }
+
+    /// Drop the offscreen textures and what the renderers still know of buffers that are gone.
+    fn free_textures(&mut self) {
+        self.postprocess_textures.clear();
+        if let Err(err) = self.api.cleanup_texture_cache() {
+            warn!("Failed to free textures: {:?}", err);
+        }
     }
 
     fn node_removed(&mut self, node: DrmNode) {
