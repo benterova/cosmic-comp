@@ -12,7 +12,7 @@ use crate::{
     state::SurfaceDmabufFeedback,
     utils::{
         prelude::*,
-        render_stats::{self, Part, RenderStats},
+        render_stats::{self, Part, Presented, RenderStats},
     },
     wayland::handlers::{
         compositor::recursive_frame_time_estimation,
@@ -295,45 +295,50 @@ impl Surface {
                     if output_clone.mirroring().is_some() {
                         return;
                     }
-                    state.common.update_primary_output(&output_clone, &states);
-                    let kms = state.backend.kms();
-                    let surface = &mut kms
-                        .drm_devices
-                        .get_mut(&dev_node)
-                        .unwrap()
-                        .inner
-                        .surfaces
-                        .get_mut(&crtc)
-                        .unwrap();
+                    render_stats::feedback(|| {
+                        state.common.update_primary_output(&output_clone, &states);
+                        let kms = state.backend.kms();
+                        let surface = &mut kms
+                            .drm_devices
+                            .get_mut(&dev_node)
+                            .unwrap()
+                            .inner
+                            .surfaces
+                            .get_mut(&crtc)
+                            .unwrap();
 
-                    state
-                        .common
-                        .send_dmabuf_feedback(&output_clone, &states, |source_node| {
-                            if let Some(cached_feedback) = surface.feedback.get(&source_node) {
-                                Some(cached_feedback.clone())
-                            } else {
-                                // If we have freed the node, because it didn't have any active buffers/surfaces,
-                                // we might not be able to evaluate surface feedback yet.
-                                let render_formats =
-                                    kms.api.single_renderer(&source_node).ok()?.dmabuf_formats();
-                                // In contrast we must have the target node, if we have an active surface
-                                let target_formats = kms
-                                    .api
-                                    .single_renderer(&target_node)
-                                    .unwrap()
-                                    .dmabuf_formats();
-                                let feedback = get_surface_dmabuf_feedback(
-                                    source_node,
-                                    target_node,
-                                    render_formats,
-                                    target_formats,
-                                    surface.primary_plane_formats.clone(),
-                                    surface.overlay_plane_formats.clone(),
-                                );
-                                surface.feedback.insert(source_node, feedback.clone());
-                                Some(feedback)
-                            }
-                        });
+                        state
+                            .common
+                            .send_dmabuf_feedback(&output_clone, &states, |source_node| {
+                                if let Some(cached_feedback) = surface.feedback.get(&source_node) {
+                                    Some(cached_feedback.clone())
+                                } else {
+                                    // If we have freed the node, because it didn't have any active buffers/surfaces,
+                                    // we might not be able to evaluate surface feedback yet.
+                                    let render_formats = kms
+                                        .api
+                                        .single_renderer(&source_node)
+                                        .ok()?
+                                        .dmabuf_formats();
+                                    // In contrast we must have the target node, if we have an active surface
+                                    let target_formats = kms
+                                        .api
+                                        .single_renderer(&target_node)
+                                        .unwrap()
+                                        .dmabuf_formats();
+                                    let feedback = get_surface_dmabuf_feedback(
+                                        source_node,
+                                        target_node,
+                                        render_formats,
+                                        target_formats,
+                                        surface.primary_plane_formats.clone(),
+                                        surface.overlay_plane_formats.clone(),
+                                    );
+                                    surface.feedback.insert(source_node, feedback.clone());
+                                    Some(feedback)
+                                }
+                            });
+                    });
                 }
                 Event::Closed => {}
             })
@@ -789,6 +794,8 @@ impl SurfaceThreadState {
         // finish tracy frame
         let _ = self.vblank_frame.take();
 
+        let mut how = Presented::InTime;
+
         // mark last frame completed
         if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) =
             compositor.frame_submitted()
@@ -872,6 +879,17 @@ impl SurfaceThreadState {
 
             self.timings.presented(clock);
 
+            if let Some(presentation_time) = presentation_time
+                && let Some(frame) = self.timings.previous_frames.back()
+            {
+                how = Presented::new(
+                    frame.render_start.into(),
+                    estimated_presentation_time,
+                    presentation_time,
+                    self.timings.refresh_interval(),
+                );
+            }
+
             while let Ok(pending_image_copy_data) = frames.recv() {
                 pending_image_copy_data.send_success_when_ready(
                     self.output.current_transform(),
@@ -889,7 +907,11 @@ impl SurfaceThreadState {
             QueueState::WaitingForEstimatedVBlankAndQueued { .. } => unreachable!(),
         };
 
-        if redraw_needed || self.shell.read().animations_going() {
+        let redraw_needed = redraw_needed || self.shell.read().animations_going();
+        if let Some(stats) = &mut self.stats {
+            stats.presented(how, redraw_needed);
+        }
+        if redraw_needed {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(self.vblank_frame_name);
@@ -1379,6 +1401,7 @@ impl SurfaceThreadState {
                         }
 
                         let now = self.clock.now();
+                        let captures = frames.len();
                         for (session, frame, res) in frames {
                             if let Err(err) = send_screencopy_result(
                                 &mut renderer,
@@ -1392,6 +1415,10 @@ impl SurfaceThreadState {
                             ) {
                                 tracing::warn!(?err, "Failed to screencopy");
                             }
+                        }
+                        if let Some(stats) = &mut self.stats {
+                            stats.captures(captures);
+                            stats.done(Part::Capture);
                         }
 
                         if self.mirroring.is_none() {
@@ -1431,11 +1458,14 @@ impl SurfaceThreadState {
             }
         }
 
+        if let Some(stats) = &mut self.stats {
+            stats.done(Part::Report);
+        }
         for device in self.api.devices_mut()? {
             device.renderer_mut().cleanup_texture_cache()?;
         }
         if let Some(stats) = &mut self.stats {
-            stats.done(Part::Rest);
+            stats.done(Part::Cleanup);
         }
 
         Ok(())
